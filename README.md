@@ -1,0 +1,76 @@
+# Rollback Witness
+
+**Will a database rollback restore your data?** Rollback Witness runs paired SQLite migrations on synthetic records inside a Chainguard Check. It compares rows before and after the round trip and reports the first persistent difference by file and line.
+
+## Why test the data?
+
+A store adds a note to each order. To reverse the change, a migration copies the orders into a new table, drops the original and renames the copy. Every order survives. SQLite's [foreign-key actions](https://www.sqlite.org/foreignkeys.html#fk_schemacommands) remove all linked refunds when the original table is dropped. Integrity checks still pass.
+
+| Synthetic ledger | Before | Rebuild parent | Drop only the added column |
+| --- | ---: | ---: | ---: |
+| Orders | 1 | 1 | 1 |
+| Refunds | 3 | 0 | 3 |
+| Refunded amount in paise | 5,200 | 0 | 5,200 |
+| Foreign key violations | 0 | 0 | 0 |
+| Witness result | Baseline | Fail | Pass |
+
+## Try it
+
+From the repository root, use Python 3.11+ with SQLite 3.35+ and Git. No pip install, database credentials or network connection are needed.
+
+```sh
+python -I -B .chainguard/witness.py --all
+python -B -m unittest -v
+python -I -B .chainguard/witness.py --all --json
+```
+
+The committed migration is safe. The regression test copies it into a temporary directory, plants the parent-table rebuild, checks the exact failure and repairs the SQL. To see the failure on a branch, replace `migrations/002_note.down.sql` with the following intentionally faulty SQL. Use this only on the synthetic example.
+
+```sql
+-- Rebuilding the parent silently deletes its children.
+CREATE TABLE replacement (
+    id INTEGER PRIMARY KEY,
+    amount_paise INTEGER NOT NULL CHECK (amount_paise > 0)
+);
+INSERT INTO replacement SELECT id, amount_paise FROM orders;
+DROP TABLE orders;
+ALTER TABLE replacement RENAME TO orders;
+```
+
+Run the first command again. The report should identify line 7 and three missing refunds. Restore the original migration and rerun. The same Check should pass.
+
+```sql
+ALTER TABLE orders DROP COLUMN note;
+```
+
+## Install in another project
+
+1. Enable [Chainguard Checks](https://www.chainguard.dev/docs/chainguard/checks/getting-started) for your GitHub repository. Copy the **.chainguard** directory into its root. If you already have a configuration, merge the rollback-witness entry and its two packages into that configuration. Keep the script path intact.
+2. Use paired UTF-8 SQL files such as `001_users.up.sql` and `001_users.down.sql`. The numeric prefix controls order. Each directory is an independent migration history. Add `-- dialect: sqlite` to the first up file for explicit detection. A folder name containing sqlite, or SQLite indicators such as PRAGMA foreign_keys, AUTOINCREMENT or WITHOUT ROWID in an up file, also activate detection. Use `--sqlite` to force detection in a SQLite-only repository.
+3. The checker tries two rows per table with foreign keys filled in dependency order. For complex constraints, data-dependent cases or cycles, add `002_change.witness.sql` alongside the matching version. The fixture runs after the previous up files and before the new up file. Populate every existing user table with synthetic data. See the [refund fixture](migrations/002_note.witness.sql). Keep real user data out of fixtures.
+4. Run `chainctl checks validate .` with the [Chainguard CLI](https://www.chainguard.dev/docs/chainguard/checks/chainctl-checks-reference), then open a pull request. The Check uses the Git base supplied by Chainguard, emits file annotations and a summary, and requests no network egress. The check environment installs Git and Python 3.13. No external services are required.
+
+## What gets checked
+
+- **Scope.** On a PR, Git identifies the earliest changed migration or fixture per directory. Every affected version from there forward is rehearsed separately. Earlier up files rebuild the baseline. Without a base, all detected versions run. Use `--base <commit-id>` from the root to compare committed changes with HEAD.
+- **Data.** Row order is irrelevant. The comparison preserves duplicate counts, nulls, blobs, and SQLite value types. Missing and unexpected rows are counted separately. Values are omitted from reports.
+- **Structure.** Columns, foreign keys, indexes, table definitions, views and triggers are compared. Each script must pass integrity and foreign-key checks. Each rehearsal runs in a new in-memory database.
+- **Diagnosis.** The line for data loss is the first statement after which the original column values never return. A temporary table rebuild can therefore point at an earlier statement than the final cause. Schema differences use the final rollback statement. Check the reported SQL before applying a fix.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Rehearsals passed, or there were no applicable changes. An irrelevant PR exits quietly. JSON reports the number checked. |
+| 1 | Observed changes to data or schema after rollback. |
+| 2 | Incomplete coverage, malformed SQL, invalid history or another execution problem. Fix this before trusting a result. |
+
+## Boundaries
+
+This is a bounded sample, not a proof for every production row. The first migration starts with an empty schema. The Check tests pre-existing rows and does not simulate writes made between deployment and rollback. It treats intentional loss as a failure. SQL definition differences can include equivalent rewrites. Synthetic auto-generation is deliberately conservative. Use explicit fixtures for real domain constraints.
+
+Use SQL that runs on SQLite with foreign keys enabled. The engine rejects attached databases, virtual-table creation, extension loading, disabling foreign keys and most configuration pragmas. SQL size is capped at 512 kB per file, with 10,000 rows per snapshot, 600 statements per rehearsal, 100 targets per run and a 12-second SQLite progress budget per target. The job timeout is three minutes. Use an isolated runner for untrusted changes. A pull request can change the checker itself, so review changes to the CI directory.
+
+## Development and attribution
+
+Rollback Witness is an early build for Checkmate, Track 1, Build Your Own Check. The refund loss is a deliberately planted example. The test suite includes an independent temporary Git repository and verifies unrelated, failing and repaired commits. An official best-save pull request must be made during the event. The Check uses the [Chainguard configuration reference](https://www.chainguard.dev/docs/chainguard/checks/configuration) and [paired migration naming](https://github.com/golang-migrate/migrate/blob/master/MIGRATIONS.md).
+
+[MIT license](LICENSE)
