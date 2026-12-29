@@ -1,0 +1,7 @@
+version: 1
+environment:
+  packages: [git, python-3.13]
+checks:
+  rollback-witness:
+    cmd: python3 -I -B .chainguard/witness.py --ci
+    timeout: 3m
