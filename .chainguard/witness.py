@@ -1,0 +1,413 @@
+"""Rollback Witness. Run from a repository root with Python 3.11+."""
+import argparse
+from collections import Counter, defaultdict
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3 as sql
+import subprocess
+import sys
+import time
+
+PATTERN = re.compile(r"^(\d+)(?:[_-][^/]+)?\.(up|down|witness)\.sql$")
+DIALECT = re.compile(r"(?im)^\s*--\s*dialect\s*:\s*sqlite\b|^\s*pragma\s+foreign_keys\b|\bAUTOINCREMENT\b|\bWITHOUT\s+ROWID\b")
+IGNORE = {".git", ".chainguard", "node_modules", ".venv", "vendor", "__pycache__", ".witness"}
+MAX_BYTES = 512_000
+MAX_ROWS = 10000
+MAX_STEPS = 600
+
+
+class Problem(Exception):
+    """An invalid migration, incomplete rehearsal, or data mismatch."""
+
+
+def quote(name):
+    return '"' + name.replace('"', '""') + '"'
+
+
+def guard(action, arg, value, database, source):
+    """The migration can modify only the temporary in-memory schema."""
+    if action in (sql.SQLITE_ATTACH, sql.SQLITE_DETACH, sql.SQLITE_CREATE_VTABLE,
+                  sql.SQLITE_DROP_VTABLE, sql.SQLITE_SAVEPOINT):
+        return sql.SQLITE_DENY
+    if action == sql.SQLITE_FUNCTION and (value or "").lower() in {
+            "load_extension", "writefile", "readfile", "fts3_tokenizer"}:
+        return sql.SQLITE_DENY
+    if action == sql.SQLITE_PRAGMA:
+        key = arg.lower()
+        if key == "foreign_keys" and (value or "on").lower() in {"1", "on", "true", "yes"}:
+            return sql.SQLITE_OK
+        if key not in {"table_xinfo", "foreign_key_list", "index_list", "index_xinfo",
+                       "integrity_check", "foreign_key_check"}:
+            return sql.SQLITE_DENY
+    return sql.SQLITE_OK
+
+
+def database():
+    db = sql.connect(":memory:", isolation_level=None)
+    db.executescript("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;"
+                     "PRAGMA temp_store=MEMORY; PRAGMA max_page_count=2048;")
+    db.setlimit(sql.SQLITE_LIMIT_LENGTH, 1_000_000)
+    db.setlimit(sql.SQLITE_LIMIT_ATTACHED, 0)
+    db.setlimit(sql.SQLITE_LIMIT_COLUMN, 256)
+    db.setlimit(sql.SQLITE_LIMIT_SQL_LENGTH, MAX_BYTES)
+    db.setlimit(sql.SQLITE_LIMIT_WORKER_THREADS, 0)
+    db.set_authorizer(guard)
+    deadline = time.monotonic() + 12
+    db.set_progress_handler(lambda: int(time.monotonic() > deadline), 4000)
+    return db
+
+
+def statements(text):
+    """SQLite understands quoted semicolons, trigger bodies and comments."""
+    start = None
+    for line, raw in enumerate(text.splitlines(keepends=True), 1):
+        if start is None:
+            buf = ""
+        for ch in raw:
+            buf += ch
+            if ch == ";" and sql.complete_statement(buf):
+                if start is not None or buf.strip() != ";":
+                    yield start or line, buf
+                buf, start = "", None
+        if start is None:
+            clean = re.sub(r"/\*.*?\*/|--[^\n]*", "", buf, flags=re.S).strip()
+            if clean and not clean.startswith("/*"):
+                start = line
+            elif "/*" in buf and "*/" not in buf:
+                start = line
+    if start is not None:
+        yield start, buf
+
+
+def read(path):
+    if path.is_symlink() or path.stat().st_size > MAX_BYTES:
+        raise Problem("Refusing a symbolic link or SQL file larger than 512 kB.")
+    return path.read_text(encoding="utf-8-sig")
+
+
+def tables(db):
+    return [row[0] for row in db.execute(
+        "SELECT name FROM sqlite_schema WHERE type='table' "
+        "AND name NOT GLOB 'sqlite_*' ORDER BY name")]
+
+
+def schema(db):
+    """Column, key, index, view, trigger and table constraint definitions."""
+    meta = {}
+    for name in tables(db):
+        q = quote(name)
+        meta["table", name] = (list(db.execute(f"PRAGMA table_xinfo({q})")),
+                               sorted(db.execute(f"PRAGMA foreign_key_list({q})")))
+        for _, idx, unique, origin, partial in db.execute(f"PRAGMA index_list({q})"):
+            meta["index", idx] = (unique, origin, partial,
+                                  list(db.execute(f"PRAGMA index_xinfo({quote(idx)})")))
+    for kind, name, definition in db.execute(
+            "SELECT type,name,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' AND sql IS NOT NULL"):
+        # Keep literal contents intact while ignoring harmless whitespace and
+        # SQLite's automatic quoting of a table name during a rename.
+        tokens = re.findall(r"""'(?:''|[^'])*'|"(?:""|[^"])*"|\w+|[^\s]""", definition)
+        if kind == "table" and len(tokens) > 2 and tokens[2] == quote(name):
+            tokens[2] = name
+        meta["definition", kind + " " + name] = tokens
+    return meta
+
+
+def snapshot(db, projection=None):
+    """A multiset preserves duplicates, storage types and NULLs without row order."""
+    result = {}
+    n = 0
+    for name in tables(db):
+        cols = "*"
+        if projection is not None:
+            if name not in projection:
+                continue
+            available = {r[1] for r in db.execute(f"PRAGMA table_xinfo({quote(name)})")}
+            if not set(projection[name]).issubset(available):
+                continue
+            cols = ",".join(map(quote, projection[name]))
+        bag = Counter()
+        for row in db.execute(f"SELECT {cols} FROM {quote(name)}"):
+            n += 1
+            if n > MAX_ROWS:
+                raise Problem("Fixture exceeds the 10,000-row rehearsal limit.")
+            bag[tuple((type(v).__name__, v) for v in row)] += 1
+        result[name] = bag
+    return result
+
+
+def synthetic(db):
+    """Try two distinct rows per table, visiting referenced tables first."""
+    pending = tables(db)
+    originals = set(pending)
+    samples = {}
+    skipped = []
+    while pending:
+        eligible = [t for t in pending if not any(
+            fk[2] in pending and fk[2] != t
+            for fk in db.execute(f"PRAGMA foreign_key_list({quote(t)})"))]
+        if not eligible:
+            skipped.extend(pending)
+            break
+        for name in eligible:
+            pending.remove(name)
+            q = quote(name)
+            cols = [r for r in db.execute(f"PRAGMA table_xinfo({q})") if not r[6]]
+            keys = list(db.execute(f"PRAGMA foreign_key_list({q})"))
+            pk = next((r[1] for r in cols if r[5] == 1), None)
+            for k in (1, 2):
+                values = {}
+                for j, (_, col, kind, _, _, _, _) in enumerate(cols):
+                    num = k * 100 + j
+                    kind = kind.upper()
+                    value = num
+                    if any(t in kind for t in ("TEXT", "CHAR", "CLOB")):
+                        value = f"w{k}_{j}"
+                    elif "BLOB" in kind:
+                        value = bytes([k, j])
+                    elif any(t in kind for t in ("REAL", "FLOAT", "DOUBLE")):
+                        value = num + .25
+                    values[col] = value
+                for _, _, target, local, remote, *_ in keys:
+                    if target == name:
+                        values[local] = values.get(remote or pk)
+                    elif target in samples:
+                        parent, default_key = samples[target]
+                        values[local] = parent.get(remote or default_key)
+                names = ",".join(map(quote, values))
+                marks = ",".join("?" for _ in values)
+                try:
+                    db.execute(f"INSERT INTO {q} ({names}) VALUES ({marks})", tuple(values.values()))
+                    samples.setdefault(name, (values, pk))
+                except sql.IntegrityError:
+                    continue
+            if name not in samples and db.execute(f"SELECT 1 FROM {q} LIMIT 1").fetchone() is None:
+                skipped.append(name)
+    if originals and skipped:
+        raise Problem("Cannot populate " + ", ".join(skipped) +
+                      ". Supply a matching .witness.sql fixture for this version.")
+
+
+def integrity(db):
+    if db.in_transaction:
+        raise Problem("Migration left an open transaction. End it explicitly.")
+    if db.execute("PRAGMA foreign_key_check").fetchone():
+        raise Problem("Foreign-key violations remain after this script.")
+    if db.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+        raise Problem("SQLite integrity check failed.")
+
+
+def rehearse(history, pair, root):
+    file, line, stage = pair["up"], 1, "baseline"
+    out = dict(status="pass", path=file.relative_to(root).as_posix(), line=1,
+               version=file.name[:-7], rows={}, issues=[], stage=stage)
+    steps = 0
+    with closing(database()) as db:
+        def run(path, phase, observe=None):
+            nonlocal file, line, stage, steps
+            file, line, stage = path, 1, phase
+            for line, statement in statements(read(path)):
+                steps += 1
+                if steps > MAX_STEPS:
+                    raise Problem("Exceeded the rehearsal statement limit.")
+                db.execute(statement)
+                if observe:
+                    observe(path, line)
+            integrity(db)
+
+        try:
+            for earlier in history:
+                run(earlier, "baseline")
+            stage, file, line = "fixture", pair["up"], 1
+            if "witness" in pair:
+                run(pair["witness"], "fixture")
+                out["seed"] = "fixture"
+            else:
+                synthetic(db)
+                integrity(db)
+                out["seed"] = "generated"
+            before, definitions = snapshot(db), schema(db)
+            if before and any(not bag for bag in before.values()):
+                raise Problem("An empty baseline table would hide data loss. Populate it in the fixture.")
+            locations = {}
+            # A new column changes tuple width, even when every old value is
+            # preserved. Trace only the baseline columns until the final diff.
+            projection = {name: [r[1] for r in definitions["table", name][0]]
+                          for name in before}
+
+            def trace(path, number):
+                live = snapshot(db, projection)
+                for name, original in before.items():
+                    if live.get(name) == original:
+                        locations.pop(name, None)
+                    else:
+                        locations.setdefault(name, (path, number, stage))
+
+            run(pair["up"], "up", trace)
+            run(pair["down"], "down", trace)
+            after, restored = snapshot(db), schema(db)
+            out["integrity"] = "ok"
+            for name, original in before.items():
+                current = after.get(name, Counter())
+                lost, added = (original - current).total(), (current - original).total()
+                out["rows"][name] = dict(before=original.total(), after=current.total(),
+                                         removed=lost, added=added)
+                if lost or added:
+                    where, number, phase = locations.get(name, (file, line, stage))
+                    hint = "Preserve the original column values and duplicate rows during the copy."
+                    if lost and not added:
+                        hint = ("Check cascading deletes and filters. Prefer an in-place ALTER TABLE "
+                                "when possible, or preserve and restore dependent rows.")
+                    out["issues"].append(dict(path=where.relative_to(root).as_posix(), line=number,
+                        stage=phase, table=name, message=f"{name}: {lost} row(s) missing, "
+                        f"{added} unexpected after rollback. " + hint))
+            for key in sorted(set(definitions) | set(restored)):
+                if definitions.get(key) != restored.get(key):
+                    out["issues"].append(dict(path=file.relative_to(root).as_posix(), line=line,
+                        stage="down", message=f"Schema drift in {key[1]}. Restore its original definition."))
+            if out["issues"]:
+                out["status"] = "fail"
+                out.update({k: out["issues"][0][k] for k in ("path", "line", "stage")})
+            else:
+                out.update(path=file.relative_to(root).as_posix(), line=line, stage="down")
+        except (sql.Error, Problem, OSError, UnicodeError, OverflowError) as exc:
+            message = str(exc) if isinstance(exc, Problem) else (
+                f"{getattr(exc, 'sqlite_errorname', type(exc).__name__)} during {stage}. "
+                "Check SQLite syntax, constraints, fixture coverage and restricted operations.")
+            out.update(status="error", path=file.relative_to(root).as_posix(), line=line, stage=stage)
+            out["issues"].append(dict(path=out["path"], line=line, stage=stage, message=message))
+    return out
+
+def changes(base):
+    if not base:
+        return None
+    if not re.fullmatch("[a-fA-F0-9]{7,64}", base):
+        raise Problem("The base must be a Git commit ID.")
+    try:
+        data = subprocess.run(["git", "diff", "--no-renames", "--name-only", "-z",
+                               base, "HEAD", "--"], capture_output=True, timeout=12, check=True)
+        return {os.fsdecode(p) for p in data.stdout.split(b"\0") if p}
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Problem("Cannot read the Git base. Fetch the base commit or run locally with --all.") from exc
+
+
+def discover(root, changed, force):
+    """Select changed versions and replay dependent versions in order."""
+    groups = defaultdict(dict)
+    for folder, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in IGNORE and not (Path(folder) / d).is_symlink())
+        for filename in sorted(files):
+            m = PATTERN.fullmatch(filename)
+            if m:
+                groups[Path(folder)][filename] = Path(folder) / filename
+    if changed is not None:
+        for rel in changed:
+            p = root / rel
+            if PATTERN.fullmatch(p.name) and not set(Path(rel).parts) & IGNORE and not p.exists():
+                if not p.parent.resolve().is_relative_to(root):
+                    raise Problem("Changed migration path leaves the repository.")
+                groups[p.parent][p.name] = p
+    for folder, files in groups.items():
+        touched = [p for p in files.values() if changed is None or p.relative_to(root).as_posix() in changed]
+        if not touched:
+            continue
+        if not force and "sqlite" not in folder.relative_to(root).as_posix().lower():
+            if not any(DIALECT.search(read(p)) for p in files.values() if p.is_file() and p.name.endswith(".up.sql")):
+                continue
+        first = min(int(PATTERN.fullmatch(p.name)[1]) for p in touched)
+        versions = defaultdict(dict)
+        for name, path in files.items():
+            ver, role = PATTERN.fullmatch(name).groups()
+            if not path.exists():
+                raise Problem(f"{path.relative_to(root)} was removed. Keep published migration history intact.")
+            pair = versions[int(ver)]
+            if role in pair:
+                raise Problem(f"Duplicate migration {ver}.{role} in {folder.relative_to(root)}.")
+            pair[role] = path
+        history = []
+        for version, pair in sorted(versions.items()):
+            path = next(iter(pair.values()))
+            if "up" not in pair or (version >= first and "down" not in pair):
+                raise Problem(f"{path.relative_to(root)} needs matching up.sql and down.sql files.")
+            if len({p.name.rsplit('.', 2)[0] for p in pair.values()}) > 1:
+                raise Problem(f"{path.relative_to(root)} has mismatched filenames for this version.")
+            if version >= first:
+                yield history.copy(), pair
+            history.append(pair["up"])
+
+
+def check(root, changed=None, force=False):
+    root = Path(root).resolve(strict=True)
+    if not root.is_dir():
+        raise Problem("Expected a project directory.")
+    results = []
+    for history, pair in discover(root, changed, force):
+        if len(results) >= 100:
+            raise Problem("More than 100 targeted versions. Run against a narrower directory.")
+        results.append(rehearse(history, pair, root))
+    return results
+
+
+def safe(value):
+    return re.sub(r"[^A-Za-z0-9 _./()'+:,-]", "?", str(value))[:450].replace("::", ": ")
+
+
+def display(results, ci):
+    for result in results:
+        print(f"{result['status'].upper()}  {safe(result['path'])}:{result['line']}  "
+              f"({result.get('seed', 'incomplete')} rehearsal)")
+        for table, counts in result["rows"].items():
+            print(f"  {safe(table)}  {counts['before']} -> {counts['after']}  "
+                  f"missing {counts['removed']}, unexpected {counts['added']}")
+        for issue in result["issues"][:15]:
+            msg = safe(issue["message"])
+            path = safe(issue["path"])
+            print(f"  {path}:{issue['line']} [{issue['stage']}] {msg}")
+            if ci:
+                print(f"::error file={path.replace(',', '%2C').replace(':', '%3A')},line={issue['line']}::{msg}")
+    if ci and results:
+        print("::sandbox-summary::")
+        print("### Rollback Witness\n\nMigration | Result | Missing | Unexpected\n---|---|---:|---:")
+        for item in results:
+            rows = list(item["rows"].values())
+            counts = [str(sum(r[k] for r in rows)) if item["status"] != "error" else "?"
+                      for k in ("removed", "added")]
+            print(f"`{safe(item['version'])}` | {item['status'].upper()} | {' | '.join(counts)}")
+        print("\nOnly synthetic fixtures and migration-defined rows were compared. No row values are logged.")
+        print("::end-sandbox-summary::")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", nargs="?", default=".")
+    parser.add_argument("--ci", action="store_true", help="Emit Chainguard annotations and summary.")
+    parser.add_argument("--sqlite", action="store_true", help="Treat every matching directory as SQLite.")
+    parser.add_argument("--json", action="store_true", help="Emit a machine-readable report.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--all", action="store_true", help="Rehearse every discovered version.")
+    mode.add_argument("--base", help="Git base commit ID for committed changes relative to HEAD.")
+    args = parser.parse_args()
+    try:
+        base = None if args.all else args.base or os.environ.get("CHAINGUARD_BASE_REVISION")
+        if base and Path(args.root).resolve() != Path.cwd().resolve():
+            raise Problem("Use a Git base only from the repository root.")
+        found = check(args.root, changes(base), args.sqlite)
+        code = max(({"pass": 0, "fail": 1, "error": 2}[r["status"]] for r in found), default=0)
+        if args.json:
+            print(json.dumps({"format": 1, "checked": len(found), "results": found}, ensure_ascii=True))
+        else:
+            display(found, args.ci)
+        return code
+    except (Problem, OSError, UnicodeError, ValueError) as exc:
+        message = safe(exc) if isinstance(exc, Problem) else "Could not read the migration files."
+        if args.json:
+            print(json.dumps({"format": 1, "error": message}))
+        else:
+            print(("::error::" if args.ci else "ERROR ") + message)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
