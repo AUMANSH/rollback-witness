@@ -21,7 +21,7 @@ IGNORE = {".git", ".chainguard", "node_modules", ".venv", "vendor", "__pycache__
 MAX_BYTES = 512_000
 MAX_ROWS = 10000
 MAX_STEPS = 600
-MAX_PROBES = 6
+MAX_PROBES = 9
 MAX_PROBES_TOTAL = 48
 EXIT = {"pass": 0, "fail": 1, "error": 2}
 
@@ -317,9 +317,14 @@ def candidates(before, definitions):
             fields = ", ".join(quote(col[1]) for col in writable)
             tail = f"({fields}) SELECT {fields}{targets[0][2]}" if fields else "DEFAULT VALUES"
             attempts.insert(1, Write("insert", name, None, f"INSERT INTO {table} {tail};"))
-        # For composite keys, try one edit at each rank before the deletes.
-        # Single-column integer keys keep their update, insert, delete order.
-        delete_at = max(2, len(targets))
+        # With three ranks, give each column a turn before repeating a column.
+        # Six edits cover two full columns and leave room for all three deletes.
+        # Smaller key sets keep their existing operation order.
+        delete_at = 2
+        if len(targets) == 3:
+            ranks = {edge: i for i, (edge, _, _) in enumerate(targets)}
+            attempts.sort(key=lambda write: ranks[write.edge])
+            delete_at = 6
         for index, (edge, where, _) in enumerate(targets):
             attempts.insert(delete_at + index, Write("delete", name, None, f"DELETE FROM {table}{where};", edge))
         by_table.append(attempts)
