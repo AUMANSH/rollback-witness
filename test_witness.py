@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -77,6 +78,44 @@ class WitnessTests(unittest.TestCase):
         self.ledger()
         (self.folder / "002_note.witness.sql").unlink()
         self.assertEqual(self.result()["rows"]["refunds"]["removed"], 2)
+
+    def test_refund_order_swap_with_unchanged_totals(self):
+        schema = (ROOT / "migrations" / "001_ledger.up.sql").read_text(encoding="utf8")
+        self.write("1_ledger.up.sql", schema)
+        self.write("1_ledger.down.sql", "DROP TABLE refunds; DROP TABLE orders;")
+        seed = """INSERT INTO orders VALUES (7, 50000), (8, 60000);
+INSERT INTO refunds VALUES (21, 7, 1250), (22, 8, 1700);"""
+        up = "ALTER TABLE orders ADD COLUMN note TEXT;"
+        repair = "ALTER TABLE orders DROP COLUMN note;"
+        faulty = ("-- Both new parent IDs are valid.\n"
+                  "UPDATE refunds SET order_id = CASE order_id WHEN 7 THEN 8 ELSE 7 END;\n"
+                  + repair)
+        self.write("2_note.witness.sql", seed)
+        self.write("2_note.up.sql", up)
+        self.write("2_note.down.sql", faulty)
+
+        # Independently verify why a count, total and foreign-key audit would pass.
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.executescript(schema + "\n" + seed)
+        audit = "SELECT count(*), sum(amount_paise) FROM refunds"
+        self.assertEqual(db.execute(audit).fetchone(), (2, 2950))
+        db.executescript(up + "\n" + faulty)
+        self.assertEqual(db.execute(audit).fetchone(), (2, 2950))
+        self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+        self.assertEqual(db.execute("SELECT id, order_id FROM refunds ORDER BY id").fetchall(),
+                         [(21, 8), (22, 7)])
+
+        broken = self.result()
+        self.assertEqual((broken["status"], broken["integrity"]), ("fail", "ok"))
+        self.assertEqual(broken["rows"]["orders"], dict(before=2, after=2, removed=0, added=0))
+        self.assertEqual(broken["rows"]["refunds"], dict(before=2, after=2, removed=2, added=2))
+        self.assertEqual((broken["path"], broken["stage"], broken["line"]),
+                         ("sqlite/2_note.down.sql", "down", 2))
+        self.write("2_note.down.sql", repair)
+        fixed = self.result()
+        self.assertEqual(fixed["status"], "pass")
+        self.assertEqual(fixed["rows"]["refunds"], dict(before=2, after=2, removed=0, added=0))
 
     def test_clean_column_round_trip(self):
         self.fixture()
