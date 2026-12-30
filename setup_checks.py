@@ -2,6 +2,7 @@
 import argparse
 from contextlib import contextmanager
 import hashlib
+import os
 from pathlib import Path
 import platform
 import re
@@ -15,6 +16,33 @@ import urllib.request
 HERE = Path(__file__).resolve().parent
 FILES = (".chainguard/ci.yaml", "checks/witness.py")
 DIST = "https://dl.enforce.dev/chainctl/latest/"
+
+
+@contextmanager
+def git_path():
+    """Expose a Windows Git installation to this process and its children only."""
+    previous = os.environ.get("PATH")
+    if shutil.which("git"):
+        yield
+        return
+    candidates = []
+    if sys.platform == "win32":
+        for var, folder in (("ProgramFiles", "Git"), ("LOCALAPPDATA", "Programs/Git")):
+            if os.environ.get(var):
+                candidates.append(Path(os.environ[var]) / folder / "cmd")
+        candidates.append(Path.home() / ".cache/codex-runtimes/codex-primary-runtime/dependencies/native/git/cmd")
+    folder = next((d for d in candidates if d.is_absolute() and (d / "git.exe").is_file()), None)
+    if folder is None:
+        raise ValueError("Git was not found. Install Git and open a new terminal before retrying.")
+    print(f"Using Git from {folder} for this command only.", flush=True)
+    os.environ["PATH"] = str(folder) + os.pathsep + (previous or "")
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("PATH", None)
+        else:
+            os.environ["PATH"] = previous
 
 
 def install(target):
@@ -110,7 +138,7 @@ def main(argv=None):
         target = getattr(args, "target", HERE).resolve(strict=True)
         if not (target / FILES[0]).is_file():
             raise ValueError("The target is missing .chainguard/ci.yaml.")
-        with cli() as binary:
+        with git_path(), cli() as binary:
             subprocess.run([binary, "checks", "validate", "."], cwd=target, check=True)
             if args.command == "activate":
                 print("Sign in to the account that owns your repository. Review the Starter terms.")

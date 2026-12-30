@@ -2,6 +2,7 @@
 import contextlib
 import hashlib
 import io
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -64,11 +65,26 @@ class SetupTests(unittest.TestCase):
         with patch.object(setup.platform, "system", return_value="Linux"), \
              patch.object(setup.platform, "machine", return_value="x86_64"), \
              patch.object(setup.urllib.request, "urlopen", side_effect=[io.BytesIO(idx), io.BytesIO(b"bad")]), \
-             patch.object(setup.shutil, "which", return_value=None), \
+             patch.object(setup.shutil, "which", side_effect=lambda name: name if name == "git" else None), \
              patch.object(setup.subprocess, "run") as run, \
-             contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+             contextlib.redirect_stderr(io.StringIO()) as errors, contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(setup.main(["validate"]), 2)
             run.assert_not_called()
+            self.assertIn("checksum mismatch", errors.getvalue())
+
+    def test_missing_git_uses_session_path_and_restores_it_on_failure(self):
+        git_dir = self.root / ".cache/codex-runtimes/codex-primary-runtime/dependencies/native/git/cmd"
+        git_dir.mkdir(parents=True)
+        (git_dir / "git.exe").touch()
+        with patch.dict(os.environ, {"PATH": "unrelated", "ProgramFiles": "", "LOCALAPPDATA": ""}), \
+             patch.object(setup.shutil, "which", return_value=None), \
+             patch.object(setup.sys, "platform", "win32"), \
+             patch.object(Path, "home", return_value=self.root), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                with setup.git_path():
+                    self.assertEqual(os.environ["PATH"], str(git_dir) + os.pathsep + "unrelated")
+                    raise RuntimeError("interrupted")
+            self.assertEqual(os.environ["PATH"], "unrelated")
 
     def test_validation_never_logs_in(self):
         with patch.object(setup, "cli", return_value=contextlib.nullcontext("chainctl")), \
