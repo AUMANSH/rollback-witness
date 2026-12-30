@@ -22,7 +22,7 @@ jobs:
       - name: Rehearse SQLite migrations
         env:
           CHAINGUARD_BASE_REVISION: ${{ github.event.pull_request.base.sha }}
-        run: python3 -I -B .chainguard/witness.py --ci
+        run: python3 -I -B checks/witness.py --ci
       - name: Validate Chainguard configuration locally
         if: always() && !cancelled()
         shell: bash
