@@ -35,6 +35,8 @@ UPDATE lots SET reserved = (
 
 def demo(warehouse=False, *, middle=False):
     """Run the same check twice. Only the rollback differs between these copies."""
+    if warehouse and middle:
+        raise rw.Problem("Choose either the two-site or the three-site warehouse demo.")
     if middle:
         source, rollback, fault = LOTS, "002_audit.down.sql", STALE_LOT
     elif warehouse:

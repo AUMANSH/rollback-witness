@@ -64,6 +64,56 @@ class MiddleKeys(unittest.TestCase):
                                              rejected=0, unchanged=0, stop="budget"))
         self.assertEqual([r["probe"]["edge"] for r in item["runs"][1:]], ["first", "last"])
 
+    def test_second_column_loss_and_all_three_deletes_fit_in_one_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = {
+                "001_stock.up.sql": """-- dialect: sqlite
+                    CREATE TABLE stock (site TEXT, sku TEXT, units INT, held INT,
+                                        PRIMARY KEY (site, sku)) WITHOUT ROWID;""",
+                "001_stock.down.sql": "DROP TABLE stock;",
+                "002_bin.witness.sql": """INSERT INTO stock VALUES
+                    ('east','v',19,2), ('south','v',14,7), ('west','v',20,4);""",
+                "002_bin.up.sql": "ALTER TABLE stock ADD COLUMN bin TEXT;",
+            }
+            for name, sql in files.items():
+                (root / name).write_text(sql, encoding="utf8")
+            down = root / "002_bin.down.sql"
+
+            def check(prefix):
+                down.write_text(prefix + "ALTER TABLE stock DROP COLUMN bin;", encoding="utf8")
+                result, = rw.check(root, {down.name}, probe=True)
+                return result
+
+            # Even the old six-attempt budget should now reach the second column.
+            with patch.object(rw, "MAX_PROBES", 6):
+                stale = check("UPDATE stock SET held=7 WHERE site='south';\n")
+            self.assertEqual(stale["status"], "fail")
+            self.assertEqual(stale["probe"], dict(operation="update", table="stock",
+                                                  column="held", edge="middle"))
+            self.assertEqual(stale["probes"]["tested"], 6)
+            revived = check("INSERT OR IGNORE INTO stock VALUES ('south','v',14,7,NULL);\n")
+            self.assertEqual(revived["status"], "fail")
+            self.assertEqual((revived["probe"]["operation"], revived["probe"]["edge"]),
+                             ("delete", "middle"))
+            repaired = check("")
+            self.assertEqual(repaired["status"], "pass")
+            self.assertEqual(repaired["probes"]["tested"], 9)
+            self.assertEqual([r["probe"]["column"] for r in repaired["runs"][1:]],
+                             ["units", "held"] * 3 + [None] * 3)
+
+    def test_conflicting_warehouse_demos_are_rejected_by_python_and_cli(self):
+        with self.assertRaisesRegex(rw.Problem, "Choose either"):
+            report.demo(warehouse=True, middle=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "conflict.html"
+            run = subprocess.run([sys.executable, "-B", report.__file__, "--warehouse-demo",
+                                  "--middle-demo", "--output", str(dest)],
+                                 text=True, capture_output=True, timeout=15)
+            self.assertEqual(run.returncode, 2)
+            self.assertIn("--middle-demo", run.stderr)
+            self.assertFalse(dest.exists())
+
     def test_cli_produces_a_matching_repaired_replay(self):
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "middle.html"
