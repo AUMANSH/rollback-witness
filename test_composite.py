@@ -162,6 +162,29 @@ ALTER TABLE stock DROP COLUMN bin;""")
         self.assertEqual(item["probes"]["stop"], "budget")
         self.assertEqual(item["probes"]["attempted"], 1)
 
+    def test_fixture_values_are_absent_from_every_output(self):
+        # Use distinctive counts so ordinary report numbers cannot hide a leak.
+        self.put("002_bin.witness.sql", """INSERT INTO stock VALUES
+            ('sku_PRIVATE_709','north_PRIVATE_802',8264901),
+            ('sku_PRIVATE_709','south',9173052);""")
+        self.put(self.down.name, report.STALE_STOCK + self.good)
+        exports = []
+        result = self.check(exports)
+        write, = exports
+        self.assertEqual(result["status"], "fail")
+        self.assertEqual(result["probe"]["edge"], "last")
+        outputs = {"html": report.render([result], write), "sql": write}
+        for name, flags in (("plain", []), ("ci", ["--ci"]), ("json", ["--json"])):
+            case = subprocess.run([sys.executable, "-I", "-B", rw.__file__, "--all", "--probe", *flags],
+                                  cwd=self.root, text=True, capture_output=True, timeout=15)
+            self.assertEqual(case.returncode, 1)
+            outputs[name] = case.stdout + case.stderr
+        for surface, content in outputs.items():
+            with self.subTest(output=surface):
+                for value in ("sku_PRIVATE_709", "north_PRIVATE_802", "south",
+                              "8264901", "8264902", "9173052", "9173053"):
+                    self.assertNotIn(value, content)
+
     def test_event_details_export_and_privacy(self):
         self.put(self.down.name, report.STALE_STOCK + self.good)
         def cli(*flags):
@@ -187,7 +210,15 @@ ALTER TABLE stock DROP COLUMN bin;""")
         self.assertEqual(results[1]["probes"]["tested"], 4)
         html = report.render(results, write)
         self.assertIn("stale/sqlite-reservations/002_bin.down.sql", html)
-        self.assertNotIn("widget", html)
+        for literal in ("widget", "north", "south"):
+            self.assertNotIn(literal, html)
+        # Changing only the numeric fixture values leaves all counts, labels
+        # and SQL identifiers identical. The full HTML must stay identical too.
+        copy = shutil.copytree(report.RESERVATIONS, self.root / report.RESERVATIONS.name)
+        (copy / "002_bin.witness.sql").write_text("""INSERT INTO stock VALUES
+            ('widget','north',7264931),('widget','south',9134025);""", encoding="utf8")
+        with patch.object(report, "RESERVATIONS", copy):
+            self.assertEqual(html, report.render(*report.demo(warehouse=True)))
 
 
 if __name__ == "__main__":
