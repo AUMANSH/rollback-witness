@@ -14,6 +14,21 @@ A store adds a note to each order. To reverse the change, a migration copies the
 | Foreign key violations | 0 | 0 | 0 |
 | Witness result | Baseline | Fail | Pass |
 
+### What if every row survives?
+
+SQLite can still issue the wrong ID. Suppose tickets 1 and 2 have been issued and ticket 2 is retired. Rebuilding the table by copying only ticket 1 can erase the [AUTOINCREMENT history](https://www.sqlite.org/autoinc.html). A new ticket can now reuse ID 2 and inherit a reference meant for the old ticket.
+
+The [regression test](test_sequences.py) performs a real insert in each independent in-memory database. The checker reads the counter and does not need to make that extra insert.
+
+| Ticket ledger | Before migration | Copy surviving tickets | Drop only the new column |
+| --- | ---: | ---: | ---: |
+| Existing tickets | 1 | 1 | 1 |
+| Integrity | OK | OK | OK |
+| ID allocated to the next ticket | 3 | 2 | 3 |
+| Witness result | Baseline | Fail on the table drop | Pass |
+
+To exercise this protection in your own project, create two synthetic records in a `.witness.sql` fixture and delete the record with the largest generated ID before the upgrade. Run `python -B -m unittest -v test_sequences` in this repository to reproduce the example.
+
 ## Try it
 
 From the repository root, use Python 3.11+ with SQLite 3.35+ and Git. No pip install, database credentials or network connection are needed.
@@ -78,6 +93,7 @@ The pre-event [refund rollback pull request](https://github.com/AUMANSH/rollback
 - **Scope.** On a PR, Git identifies the earliest changed migration or fixture per directory. Every affected version from there forward is rehearsed separately. Earlier up files rebuild the baseline. Without a base, all detected versions run. Use `--base <commit-id>` from the root to compare committed changes with HEAD.
 - **Data.** Row order is irrelevant. The comparison preserves duplicate counts, nulls, blobs, and SQLite value types. Missing and unexpected rows are counted separately. Values are omitted from reports.
 - **Structure.** Columns, foreign keys, indexes, table definitions, views and triggers are compared. Each script must pass integrity and foreign-key checks. Each rehearsal runs in a new in-memory database.
+- **Retired IDs.** For AUTOINCREMENT tables whose rows and columns return intact, the checker flags a counter that falls below its previous value when that value exceeded the largest surviving key. Restoring the counter or advancing it passes. Ordinary INTEGER PRIMARY KEY tables have no equivalent history to check.
 - **Diagnosis.** The line for data loss is the first statement after which the original column values never return. A temporary table rebuild can therefore point at an earlier statement than the final cause. Schema differences use the final rollback statement. Check the reported SQL before applying a fix.
 
 | Exit | Meaning |
