@@ -1,6 +1,17 @@
 # Rollback Witness
 
-**Will a database rollback restore your data?** Rollback Witness runs paired SQLite migrations on synthetic records inside a Chainguard Check. It compares rows before and after the round trip and reports the first persistent difference by file and line.
+**Will a database rollback restore your data?** Rollback Witness runs paired SQLite migrations on synthetic records inside a Chainguard Check. It compares rows, schema and ID allocation history, then points to the SQL that needs attention.
+
+**See a live Check** · [Ticket rollback PR](https://github.com/AUMANSH/rollback-witness/pull/5) · [Chainguard failure on line 7](https://github.com/AUMANSH/rollback-witness/pull/5/checks?check_run_id=163060960210) · [Chainguard pass after the fix](https://github.com/AUMANSH/rollback-witness/pull/5/checks?check_run_id=163061491259)
+
+## Team and contributions
+
+| Contributor | Example | Verified result |
+| --- | --- | --- |
+| [Komal Kumari](https://github.com/komalkumari88-kk) | [Refund ownership regression](https://github.com/AUMANSH/rollback-witness/pull/3) | Catches refunds assigned to the wrong orders even when totals and foreign keys still match. |
+| [Aumansh Gupta](https://github.com/AUMANSH) | [SQLite ID allocation check](https://github.com/AUMANSH/rollback-witness/pull/4) | Catches reuse of a retired ticket ID even when all surviving rows match. |
+
+Both cases run in the [Windows and Linux test suite](https://github.com/AUMANSH/rollback-witness/actions/runs/52689291638). The linked pull requests show the changes, reviews and test results.
 
 ## Why test the data?
 
@@ -84,9 +95,11 @@ The [GitHub Actions workflow](.github/workflows/rollback.yml) runs the tests and
 
 ### Rehearsal evidence
 
+In [PR #5](https://github.com/AUMANSH/rollback-witness/pull/5), we deliberately planted a table rebuild in a synthetic rollback. The hosted Check flagged the drop while reporting zero missing and zero unexpected rows. Changing only the rollback to remove the added column in place preserved the ticket history. The checker and fixture stayed the same. Try the [repaired example](examples/sqlite-tickets) with `python -I -B checks/witness.py examples/sqlite-tickets --all --ci`.
+
 The pre-event [refund rollback pull request](https://github.com/AUMANSH/rollback-witness/pull/1) has a [failing run](https://github.com/AUMANSH/rollback-witness/actions/runs/52650909560) and a [passing run](https://github.com/AUMANSH/rollback-witness/actions/runs/52651009993) in GitHub Actions. The first points to the table drop on line 7. The second retains all three refunds. These are development runs. An event-week Chainguard run is still needed.
 
-[Komal Kumari's regression PR](https://github.com/AUMANSH/rollback-witness/pull/3) covers wrong ownership. Two refunds total 2,950 paise both before and after rollback. The faulty SQL swaps the two parent IDs. Both foreign keys still resolve. The checker detects both missing original rows and both unexpected replacements. Run just this case with `python -B -m unittest -v test_witness.WitnessTests.test_refund_order_swap_with_unchanged_totals`.
+The refund ownership test checks two refunds totaling 2,950 paise both before and after rollback. The faulty SQL swaps the two parent IDs. Both foreign keys still resolve. The checker detects both missing original rows and both unexpected replacements. Run just this case with `python -B -m unittest -v test_witness.WitnessTests.test_refund_order_swap_with_unchanged_totals`.
 
 ## What gets checked
 
