@@ -24,9 +24,20 @@ UPDATE stock SET held = (
 """
 
 
-def demo(warehouse=False):
+LOTS = TICKETS.parent / "sqlite-lots"
+STALE_LOT = """-- A rollback replaces live reservations with the opening audit balance.
+UPDATE lots SET reserved = (
+    SELECT reserved FROM audit_start AS a
+    WHERE (a.warehouse, a.sku, a.batch) = (lots.warehouse, lots.sku, lots.batch)
+) WHERE warehouse = 'south';
+"""
+
+
+def demo(warehouse=False, *, middle=False):
     """Run the same check twice. Only the rollback differs between these copies."""
-    if warehouse:
+    if middle:
+        source, rollback, fault = LOTS, "002_audit.down.sql", STALE_LOT
+    elif warehouse:
         source, rollback, fault = RESERVATIONS, "002_bin.down.sql", STALE_STOCK
     else:
         source, rollback, fault = TICKETS, "003_priority/down.sql", STALE_LABELS
@@ -47,10 +58,13 @@ def demo(warehouse=False):
                 or results[0]["scenario"] != "probe"
                 or not any(r.get("probe") == results[0]["probe"] for r in results[1]["runs"])):
             raise rw.Problem("The demo could not verify both the failure and its repair.")
-        if warehouse and (results[0]["probe"].get("edge") != "last"
-                          or results[0]["runs"][1]["status"] != "pass"
-                          or results[0]["runs"][1]["probe"].get("edge") != "first"):
-            raise rw.Problem("Expected the first warehouse to pass and the last to fail.")
+        if middle or warehouse:
+            expected = ["first", "last", "middle"] if middle else ["first", "last"]
+            trials = results[0]["runs"][1:]
+            if ([r["probe"].get("edge") for r in trials] != expected
+                    or any(r["probe"]["operation"] != "update" for r in trials)
+                    or any(r["status"] != "pass" for r in trials[:-1])):
+                raise rw.Problem("The warehouse updates did not isolate the expected key.")
         return results, writes[0]
 
 
@@ -131,7 +145,11 @@ function add(parent,tag,text,cls){
 }
 function badge(parent,r){add(parent,'span',statusName[r.status],'pill '+r.status)}
 function metric(text,n,cls){const e=add($('metrics'),'div',undefined,'metric');add(e,'b',n,cls);add(e,'span',text)}
-if(demonstration && versions[0].probe.table==='stock'){
+if(demonstration && versions[0].probe.table==='lots'){
+  $('context').textContent='Stock audit / Verified comparison';
+  $('title').textContent='Two warehouses pass. The middle one loses a reservation.';
+  $('subtitle').textContent='One batch spans three sites. Both boundary edits survive, but the rollback restores an old audit balance at the middle key. Compare the same edit after the repair.';
+}else if(demonstration && versions[0].probe.table==='stock'){
   $('context').textContent='Inventory / Verified comparison';
   $('title').textContent='One reservation disappears at the second warehouse.';
   $('subtitle').textContent='Two warehouses stock the same product. The first update survives. Compare the last key before and after removing the stale restore from the rollback.';
@@ -208,14 +226,16 @@ def main():
     examples.add_argument("--demo", action="store_true", help="Compare a lost ticket edit and its repair.")
     examples.add_argument("--warehouse-demo", action="store_true",
                           help="Compare two warehouses sharing a product identifier.")
+    examples.add_argument("--middle-demo", action="store_true",
+                          help="Find a lost reservation between two passing warehouse keys.")
     parser.add_argument("--sqlite", action="store_true", help="Force SQLite detection.")
     parser.add_argument("--output", type=Path, default=Path(".witness/report.html"))
     args = parser.parse_args()
     try:
         if args.output.suffix.lower() != ".html":
             raise rw.Problem("Choose an HTML output filename.")
-        if args.demo or args.warehouse_demo:
-            results, statement = demo(warehouse=args.warehouse_demo)
+        if args.demo or args.warehouse_demo or args.middle_demo:
+            results, statement = demo(warehouse=args.warehouse_demo, middle=args.middle_demo)
         else:
             results, statement = rw.check(args.root, force=args.sqlite, probe=True), None
         args.output.parent.mkdir(parents=True, exist_ok=True)

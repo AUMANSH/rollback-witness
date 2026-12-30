@@ -4,6 +4,18 @@
 
 **See a live Check** · [Ticket rollback PR](https://github.com/AUMANSH/rollback-witness/pull/5) · [Chainguard failure on line 7](https://github.com/AUMANSH/rollback-witness/pull/5/checks?check_run_id=163060960210) · [Chainguard pass after the fix](https://github.com/AUMANSH/rollback-witness/pull/5/checks?check_run_id=163061491259)
 
+## Find a lost reservation between two passing warehouses
+
+An inventory audit snapshots one batch across three sites. The first and last warehouses keep every new reservation after rollback. The middle site silently goes from eight reserved units back to seven. All three rows survive and SQLite still reports a healthy database.
+
+```sh
+python -B report.py --middle-demo --output .witness/middle.html
+python -I -B checks/witness.py examples/sqlite-lots --all --probe --ci
+python -B -m unittest -v test_middle
+```
+
+Open `.witness/middle.html` and select **Compare repaired rollback**. The demo plants a stale restore in a temporary copy. See the baseline and both boundary updates pass before the middle update fails at line 2. The [committed rollback](examples/sqlite-lots/002_audit.down.sql) removes only the audit fields. All six generated writes pass after the repair. The [independent test](test_middle.py) executes the exported statement in fresh SQLite databases and verifies the counts at all three sites.
+
 ## Find a lost reservation across two warehouses
 
 Two warehouses stock the same product. A customer reserves one unit at the second site while a new release is live. Restoring the old count at that site erases the reservation. Both records survive, every key remains valid and SQLite reports a healthy database.
@@ -54,8 +66,8 @@ python -B report.py path/to/project --output .witness/project.html
 - **Migration layouts.** Use paired files such as `002_note.up.sql` and `002_note.down.sql`, or [numbered folders](https://docs.diesel.rs/2.2.x/diesel_migrations/struct.FileBasedMigrations.html) such as `003_priority/up.sql` and `003_priority/down.sql`. Optional `witness.sql` and `during.sql` files go in the same numbered folder. Both layouts can share one history. Each number must be unique. Timestamp names such as `2026-12-28-160500_center` sort by their digits. Only SQL files are read. Framework-specific metadata and transaction wrappers are outside this check.
 - **Generated writes.** The [hosted configuration](.chainguard/ci.yaml) enables `--probe`. A plain local run without the flag retains the baseline and any explicit workload. It tries numeric and text edits and deletes on primary-key tables. Inserts use a single generated integer key. Each candidate runs in its own in-memory database. No application credentials or production records are needed.
 - **Reproduction.** `--save-probe` enables probes and saves the first failing generated statement in a new file. It contains identifiers and fixed expressions. Run against one migration directory to narrow the search. To replay the finding without probes, copy that statement into a new matching `.during.sql` or `during.sql` file, then run the plain checker. Keep any existing workload intact. If no generated write produces a data or schema failure, no file is created.
-- **Composite keys.** For a multi-column primary key, the checker orders the complete keys by declared key position using binary comparisons. It targets the first and last key independently within the probe budget, including on WITHOUT ROWID tables. It skips partial keys containing NULL and samples a lone complete key once per operation. Generated inserts are disabled for composite keys.
-- **Coverage.** The checker attempts at most six generated writes per version and 48 per command. It starts no more probes after 30 seconds or a finding in that version. Constraints, unchanged state and untried candidates are counted separately. No eligible table means the baseline ran without generated write coverage. Add an explicit workload for middle keys, new key combinations, business rules and multi-step writes.
+- **Composite keys.** For a multi-column primary key, the checker orders complete keys by declared key position using binary comparisons. It samples the first, last and middle keys in that order within the probe budget, including on WITHOUT ROWID tables. For four or more keys with an even count it chooses the upper middle. It skips partial keys containing NULL, never repeats a rank for one operation on one column, and omits inserts on composite keys.
+- **Coverage.** The checker attempts at most six generated writes per version and 48 per command. It starts no more probes after 30 seconds or a finding in that version. Constraints, unchanged state and untried candidates are counted separately. No eligible table means the baseline ran without generated write coverage. Add an explicit workload for unsampled keys, new key combinations, business rules and multi-step writes.
 - **Reports.** Run [report.py](report.py) from this repository. The two-file installation keeps the CI checker standalone. The HTML report includes schema identifiers and relative paths. It omits fixture values. Choose a new output path for each report. A real scan returns the same exit status as the checker. Demo mode succeeds only when it verifies both the planted failure and the repair.
 
 ## Team and contributions
@@ -181,6 +193,8 @@ Validation uses an installed `chainctl` or downloads a temporary CLI from `dl.en
 The [GitHub Actions workflow](.github/workflows/rollback.yml) runs the tests, including [probe and report regressions](test_explorer.py), then runs the same generated probes as Chainguard. It also verifies the CLI download checksum and runs `chainctl checks validate .` without an account. A passing validation confirms the configuration format. To confirm hosted execution, open the Chainguard Checks (presubmit) result on a pull request and look for the rollback-witness job.
 
 ### Rehearsal evidence
+
+In [PR #8](https://github.com/AUMANSH/rollback-witness/pull/8), the first warehouse passed while the [last warehouse lost a reservation](https://github.com/AUMANSH/rollback-witness/pull/8/checks?check_run_id=163215706990). After removing the stale restore, [both edits and both deletes passed](https://github.com/AUMANSH/rollback-witness/pull/8/checks?check_run_id=163216012867). The three-site demo above exercises the next case, where a boundary-only check misses the loss.
 
 In [PR #5](https://github.com/AUMANSH/rollback-witness/pull/5), we deliberately planted a table rebuild in a synthetic rollback. The hosted Check flagged the drop while reporting zero missing and zero unexpected rows. Changing only the rollback to remove the added column in place preserved the ticket history. The checker and fixture stayed the same. Try the [repaired example](examples/sqlite-tickets) with `python -I -B checks/witness.py examples/sqlite-tickets --all --ci`.
 
