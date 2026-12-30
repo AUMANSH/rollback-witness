@@ -109,6 +109,39 @@ ALTER TABLE stock DROP COLUMN bin;""")
         self.put("002_bin.witness.sql", "INSERT INTO stock VALUES('a',NULL,2),(NULL,'b',3);")
         self.assertEqual(self.check()["probes"]["stop"], "no eligible table")
 
+    def test_planning_uses_only_the_existing_snapshot_with_nonadjacent_keys(self):
+        # Key order is different from column order. A NULL outside the key
+        # must not disqualify a row, and empty/zero keys are legitimate.
+        with closing(rw.database()) as db:
+            db.executescript("""
+                CREATE TABLE stock (sku TEXT, note TEXT, site INT, held INT,
+                                    PRIMARY KEY (site, sku));
+                INSERT INTO stock VALUES
+                    ('',NULL,0,1), ('PRIVATE_SENTINEL',NULL,4,3),
+                    (NULL,'partial',9,2), ('x','partial',NULL,2);
+            """)
+            before, definitions = rw.snapshot(db), rw.schema(db)
+        # The connection has already closed. Planning cannot issue another query.
+        plans = list(rw.candidates(before, definitions))
+        self.assertEqual([(p.operation, p.edge) for p in plans[:4]],
+                         [("update", "first"), ("update", "last"),
+                          ("delete", "first"), ("delete", "last")])
+        for plan in plans:
+            self.assertIn('SELECT "site", "sku"', plan.command)
+            self.assertNotIn("PRIVATE_SENTINEL", plan.command)
+            self.assertNotIn("partial", plan.command)
+
+    def test_null_key_gaps_do_not_create_a_second_target(self):
+        self.put("001_stock.up.sql", """CREATE TABLE stock
+            (sku TEXT, held INT, warehouse TEXT, PRIMARY KEY(warehouse,sku));""")
+        self.put("002_bin.witness.sql", """INSERT INTO stock VALUES
+            (NULL,1,'x'),('y',2,NULL),('',0,'');""")
+        self.put(self.down.name, self.good)
+        item = self.check()
+        self.assertEqual(item["status"], "pass")
+        self.assertEqual(item["probes"]["planned"], 2)
+        self.assertEqual(item["probes"]["tested"], 2)
+
     def test_full_keys_distinguish_case_even_with_column_collation(self):
         self.put("001_stock.up.sql", """CREATE TABLE stock
             (sku TEXT COLLATE NOCASE, warehouse TEXT, held INT,
