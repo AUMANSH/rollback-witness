@@ -1,0 +1,2 @@
+ALTER TABLE stock DROP COLUMN bin;
+DROP TABLE prior;

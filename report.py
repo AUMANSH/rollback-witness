@@ -16,17 +16,29 @@ WHERE id IN (SELECT id FROM ticket_labels);
 """
 
 
-def demo():
+RESERVATIONS = TICKETS.parent / "sqlite-reservations"
+STALE_STOCK = """-- Synthetic fault. Restore pre-deployment counts at one site.
+UPDATE stock SET held = (
+    SELECT held FROM prior WHERE prior.warehouse = stock.warehouse AND prior.sku = stock.sku
+) WHERE warehouse = 'south';
+"""
+
+
+def demo(warehouse=False):
     """Run the same check twice. Only the rollback differs between these copies."""
+    if warehouse:
+        source, rollback, fault = RESERVATIONS, "002_bin.down.sql", STALE_STOCK
+    else:
+        source, rollback, fault = TICKETS, "003_priority/down.sql", STALE_LABELS
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         results = []
         writes = []
         for variant in ("stale", "repaired"):
-            folder = shutil.copytree(TICKETS, root / variant / "sqlite-tickets")
-            down = folder / "003_priority" / "down.sql"
+            folder = shutil.copytree(source, root / variant / source.name)
+            down = folder / rollback
             if variant == "stale":
-                down.write_text(STALE_LABELS + down.read_text(encoding="utf8"), encoding="utf8")
+                down.write_text(fault + down.read_text(encoding="utf8"), encoding="utf8")
             changed = {down.relative_to(root).as_posix()}
             result, = rw.check(root, changed, probe=True, exports=writes)
             results.append(result)
@@ -35,6 +47,10 @@ def demo():
                 or results[0]["scenario"] != "probe"
                 or not any(r.get("probe") == results[0]["probe"] for r in results[1]["runs"])):
             raise rw.Problem("The demo could not verify both the failure and its repair.")
+        if warehouse and (results[0]["probe"].get("edge") != "last"
+                          or results[0]["runs"][1]["status"] != "pass"
+                          or results[0]["runs"][1]["probe"].get("edge") != "first"):
+            raise rw.Problem("Expected the first warehouse to pass and the last to fail.")
         return results, writes[0]
 
 
@@ -104,7 +120,7 @@ const $=id=>document.getElementById(id);
 const {versions,demonstration}=JSON.parse($('data').textContent);
 const rows=versions.flatMap(v=>(v.runs||[v]).map(r=>({...r,coverage:v.probes})));
 const statusName={pass:'Passed',fail:'Failed',error:'Incomplete'};
-const label=r=>r.probe ? r.probe.operation[0].toUpperCase()+r.probe.operation.slice(1)+' '+r.probe.table+(r.probe.column?'.'+r.probe.column:'') : r.scenario==='baseline'?'Baseline':'Application workload';
+const label=r=>r.probe ? r.probe.operation[0].toUpperCase()+r.probe.operation.slice(1)+' '+r.probe.table+(r.probe.column?'.'+r.probe.column:'')+(r.probe.edge?' ('+r.probe.edge+' key)':'') : r.scenario==='baseline'?'Baseline':'Application workload';
 const count=s=>rows.filter(r=>r.status===s).length;
 const risk=count('fail')+count('error');
 const omissions=versions.reduce((a,v)=>a+(v.probes?v.probes.planned-v.probes.tested:0),0);
@@ -115,7 +131,11 @@ function add(parent,tag,text,cls){
 }
 function badge(parent,r){add(parent,'span',statusName[r.status],'pill '+r.status)}
 function metric(text,n,cls){const e=add($('metrics'),'div',undefined,'metric');add(e,'b',n,cls);add(e,'span',text)}
-if(demonstration){
+if(demonstration && versions[0].probe.table==='stock'){
+  $('context').textContent='Inventory / Verified comparison';
+  $('title').textContent='One reservation disappears at the second warehouse.';
+  $('subtitle').textContent='Two warehouses stock the same product. The first update survives. Compare the last key before and after removing the stale restore from the rollback.';
+}else if(demonstration){
   $('context').textContent='Ticket migration / Verified comparison';
   $('title').textContent='Two tickets survive. One edit disappears.';
   $('subtitle').textContent='Restoring an old label overwrites a change made after deployment. Compare the same generated update before and after repairing the rollback.';
@@ -155,7 +175,7 @@ function detail(){
   }
   if(!r.issues.length)add(p,'p',r.scenario==='baseline'?'The original data and schema survived without an application write.':'The rollback preserved the expected records after the write.','callout');
   if(demonstration && r.probe){
-    const twin=rows.find(x=>x!==r&&JSON.stringify(x.probe)===JSON.stringify(r.probe));
+    const twin=rows.find(x=>x.status!==r.status&&JSON.stringify(x.probe)===JSON.stringify(r.probe));
     if(twin){
       const b=add(p,'button',twin.status==='pass'?'Compare repaired rollback →':'← See original failure','primary');
       b.onclick=()=>{filter='All';$('query').value='';selected=twin;refresh();$('list').querySelector('[aria-pressed=true]').scrollIntoView({block:'nearest'});$('details').querySelector('.primary').focus({preventScroll:true})};
@@ -184,22 +204,25 @@ $('query').oninput=refresh;$('print').onclick=()=>window.print();refresh();
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", nargs="?", type=Path, default=Path("."))
-    parser.add_argument("--demo", action="store_true", help="Compare a planted fault with its repair.")
+    examples = parser.add_mutually_exclusive_group()
+    examples.add_argument("--demo", action="store_true", help="Compare a lost ticket edit and its repair.")
+    examples.add_argument("--warehouse-demo", action="store_true",
+                          help="Compare two warehouses sharing a product identifier.")
     parser.add_argument("--sqlite", action="store_true", help="Force SQLite detection.")
     parser.add_argument("--output", type=Path, default=Path(".witness/report.html"))
     args = parser.parse_args()
     try:
         if args.output.suffix.lower() != ".html":
             raise rw.Problem("Choose an HTML output filename.")
-        if args.demo:
-            results, statement = demo()
+        if args.demo or args.warehouse_demo:
+            results, statement = demo(warehouse=args.warehouse_demo)
         else:
             results, statement = rw.check(args.root, force=args.sqlite, probe=True), None
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with args.output.open("x", encoding="utf-8") as stream:
             stream.write(render(results, statement))
         print(f"Report saved to {args.output.resolve()}")
-        return 0 if args.demo else max((rw.EXIT[r["status"]] for r in results), default=0)
+        return 0 if statement else max((rw.EXIT[r["status"]] for r in results), default=0)
     except FileExistsError:
         print("Report exists. Choose a new --output filename.", file=sys.stderr)
     except (rw.Problem, OSError, UnicodeError, ValueError) as exc:
