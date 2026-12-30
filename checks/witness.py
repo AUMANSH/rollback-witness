@@ -252,8 +252,8 @@ class Write(NamedTuple):
     edge: str | None = None
 
 
-def row_targets(db, table, keys):
-    """Choose complete keys in declared order. No fixture literal leaves SQLite."""
+def row_targets(rows, table, keys):
+    """Choose complete keys in declared order without embedding fixture values."""
     fields = [quote(col[1]) for col in keys]
     present = " AND ".join(f"{field} IS NOT NULL" for field in fields)
     source = f" FROM {table} WHERE {present}"
@@ -265,7 +265,14 @@ def row_targets(db, table, keys):
 
     # A nullable SQLite key can occur more than once. Skip partial keys and
     # avoid counting the same row twice when only one complete key exists.
-    size = len(db.execute(f"SELECT 1{source} LIMIT 2").fetchall())
+    # The original snapshot stores each cell as (type name, value). Column
+    # ids index these cells, while PK positions determine the sort order.
+    size = 0
+    for row in rows:
+        if all(row[key[0]][1] is not None for key in keys):
+            size += 1
+            if size == 2:
+                break
     selected = ", ".join(fields)
     binary = [f"{field} COLLATE BINARY" for field in fields]
     for edge, direction in (("first", "ASC"), ("last", "DESC"))[:size]:
@@ -275,7 +282,7 @@ def row_targets(db, table, keys):
         yield edge, where, target
 
 
-def candidates(db, definitions):
+def candidates(before, definitions):
     """Yield single-statement writes using only identifiers and fixed expressions."""
     by_table = []
     for (kind, name), meta in definitions.items():
@@ -286,7 +293,7 @@ def candidates(db, definitions):
         if not keys:
             continue
         table = quote(name)
-        targets = list(row_targets(db, table, keys))
+        targets = list(row_targets(before[name], table, keys))
         if not targets:
             continue
         foreign = {fk[3].casefold() for fk in references}
@@ -420,7 +427,7 @@ def replay(history, pair, root, scenario, *, plans=None, probe=None):
                 run(pair["up"], "up", trace)
                 if plans is not None and before and not locations and not db.execute(
                         "SELECT 1 FROM sqlite_temp_schema WHERE type IN ('view','table')").fetchone():
-                    plans.extend(candidates(db, definitions))
+                    plans.extend(candidates(before, definitions))
             run(pair["down"], "down", trace)
             after, restored = snapshot(db), schema(db)
             out["integrity"] = "ok"
