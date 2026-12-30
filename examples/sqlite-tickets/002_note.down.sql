@@ -1,8 +1,2 @@
--- A rollback must keep both the surviving tickets and the IDs already issued.
-CREATE TABLE replacement (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    label TEXT NOT NULL
-);
-INSERT INTO replacement SELECT id, label FROM tickets;
-DROP TABLE tickets;
-ALTER TABLE replacement RENAME TO tickets;
+-- Keep the original table and its history of issued ticket IDs.
+ALTER TABLE tickets DROP COLUMN note;
