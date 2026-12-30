@@ -11,6 +11,7 @@ import sqlite3 as sql
 import subprocess
 import sys
 import time
+from typing import NamedTuple
 
 PATTERN = re.compile(r"^(\d+)(?:[_-][^/]+)?\.(up|down|witness|during)\.sql$")
 DIRECTORY = re.compile(r"^(\d{4}-\d{2}-\d{2}-\d{6}|\d+)(?:_[^/]+)?$")
@@ -243,20 +244,51 @@ def integrity(db):
         raise Problem("SQLite integrity check failed.")
 
 
-def candidates(definitions):
+class Write(NamedTuple):
+    operation: str
+    table: str
+    column: str | None
+    command: str
+    edge: str | None = None
+
+
+def row_targets(db, table, keys):
+    """Choose complete keys in declared order. No fixture literal leaves SQLite."""
+    fields = [quote(col[1]) for col in keys]
+    present = " AND ".join(f"{field} IS NOT NULL" for field in fields)
+    source = f" FROM {table} WHERE {present}"
+    if len(keys) == 1:
+        pk = fields[0]
+        target = f"{source} ORDER BY {pk} LIMIT 1"
+        yield None, f" WHERE {pk} = (SELECT {pk}{target})", target
+        return
+
+    # A nullable SQLite key can occur more than once. Skip partial keys and
+    # avoid counting the same row twice when only one complete key exists.
+    size = len(db.execute(f"SELECT 1{source} LIMIT 2").fetchall())
+    selected = ", ".join(fields)
+    binary = [f"{field} COLLATE BINARY" for field in fields]
+    for edge, direction in (("first", "ASC"), ("last", "DESC"))[:size]:
+        order = ", ".join(f"{field} {direction}" for field in binary)
+        target = f"{source} ORDER BY {order} LIMIT 1"
+        where = f" WHERE ({', '.join(binary)}) = (SELECT {selected}{target})"
+        yield edge, where, target
+
+
+def candidates(db, definitions):
     """Yield single-statement writes using only identifiers and fixed expressions."""
     by_table = []
     for (kind, name), meta in definitions.items():
         if kind != "table":
             continue
         cols, references = meta
-        keys = [col for col in cols if col[5]]
-        if len(keys) != 1:
+        keys = sorted((col for col in cols if col[5]), key=lambda col: col[5])
+        if not keys:
             continue
-        key = keys[0][1]
-        table, pk = quote(name), quote(key)
-        target = f" FROM {table} WHERE {pk} IS NOT NULL ORDER BY {pk} LIMIT 1"
-        where = f" WHERE {pk} = (SELECT {pk}{target})"
+        table = quote(name)
+        targets = list(row_targets(db, table, keys))
+        if not targets:
+            continue
         foreign = {fk[3].casefold() for fk in references}
         writable = [col for col in cols if not col[5] and not col[6]]
         attempts = []
@@ -271,12 +303,15 @@ def candidates(definitions):
                 expr = f"{field} || '_rw'"
             else:
                 continue
-            attempts.append(("update", name, column, f"UPDATE {table} SET {field} = {expr}{where};"))
-        if keys[0][2].upper() == "INTEGER":
+            for edge, where, _ in targets:
+                command = f"UPDATE {table} SET {field} = {expr}{where};"
+                attempts.append(Write("update", name, column, command, edge))
+        if len(keys) == 1 and keys[0][2].upper() == "INTEGER":
             fields = ", ".join(quote(col[1]) for col in writable)
-            tail = f"({fields}) SELECT {fields}{target}" if fields else "DEFAULT VALUES"
-            attempts.insert(1, ("insert", name, None, f"INSERT INTO {table} {tail};"))
-        attempts.insert(2, ("delete", name, None, f"DELETE FROM {table}{where};"))
+            tail = f"({fields}) SELECT {fields}{targets[0][2]}" if fields else "DEFAULT VALUES"
+            attempts.insert(1, Write("insert", name, None, f"INSERT INTO {table} {tail};"))
+        for index, (edge, where, _) in enumerate(targets):
+            attempts.insert(2 + index, Write("delete", name, None, f"DELETE FROM {table}{where};", edge))
         by_table.append(attempts)
     # Give other tables a chance before trying a second write on the first.
     for round_ in zip_longest(*by_table):
@@ -290,8 +325,9 @@ def replay(history, pair, root, scenario, *, plans=None, probe=None):
                version=stem.name, migration=stem.relative_to(root).as_posix(),
                rows={}, issues=[], stage=stage, scenario=scenario)
     if probe:
-        action, table, column, command = probe
-        out["probe"] = dict(operation=action, table=table, column=column)
+        out["probe"] = dict(operation=probe.operation, table=probe.table, column=probe.column)
+        if probe.edge:
+            out["probe"]["edge"] = probe.edge
     steps = 0
     with closing(database()) as db:
         def run(path, phase, observe=None):
@@ -366,7 +402,9 @@ def replay(history, pair, root, scenario, *, plans=None, probe=None):
                             raise Problem("Exceeded the rehearsal statement limit.")
                         steps += 1
                         try:
-                            db.execute(command).close()
+                            with closing(db.execute(probe.command)) as cursor:
+                                if cursor.rowcount > 1:
+                                    raise Problem("Generated write affected multiple primary keys.")
                         except sql.IntegrityError:
                             return {"skipped": "constraint"}
                     else:
@@ -382,7 +420,7 @@ def replay(history, pair, root, scenario, *, plans=None, probe=None):
                 run(pair["up"], "up", trace)
                 if plans is not None and before and not locations and not db.execute(
                         "SELECT 1 FROM sqlite_temp_schema WHERE type IN ('view','table')").fetchone():
-                    plans.extend(candidates(definitions))
+                    plans.extend(candidates(db, definitions))
             run(pair["down"], "down", trace)
             after, restored = snapshot(db), schema(db)
             out["integrity"] = "ok"
@@ -474,7 +512,7 @@ def rehearse(history, pair, root, *, budget=None, exports=None):
                 if run["status"] != "pass":
                     summary["stop"] = "finding"
                     if exports is not None and run["status"] == "fail" and not exports:
-                        exports.append(plan[3])
+                        exports.append(plan.command)
                     break
     decisive = max(runs, key=lambda run: EXIT[run["status"]])
     return {**decisive, "runs": runs, **extras}
@@ -587,7 +625,8 @@ def label(run):
         return run["scenario"]
     event = run["probe"]
     field = "." + event["column"] if event["column"] else ""
-    return safe(f"probe {event['operation']} {event['table']}{field}")
+    suffix = f" ({event['edge']} key)" if event.get("edge") else ""
+    return safe(f"probe {event['operation']} {event['table']}{field}{suffix}")
 
 
 def coverage(result):
