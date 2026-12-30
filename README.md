@@ -45,6 +45,19 @@ ALTER TABLE orders DROP COLUMN note;
 
 ## Install in another project
 
+From a local clone of this repository, run these commands with Python 3.11 or later. Replace `../your-repo` with an existing repository directory.
+
+```sh
+python -I -B setup_checks.py install ../your-repo
+python -I -B setup_checks.py validate ../your-repo
+```
+
+Installation is offline. It copies only the configuration and the checker, skips identical files and stops on a conflict. In the target repository run `python -I -B checks/witness.py --all --json` and confirm that `checked` is greater than zero for a project with applicable migrations. If you have customized CI, use the manual instructions below.
+
+Validation uses an installed `chainctl` or downloads a temporary CLI from `dl.enforce.dev` and checks its SHA-256 digest against the release manifest from the same site. It does not log in. To enable the hosted service for an existing organization, run `python -I -B setup_checks.py activate YOUR_ORG` from this clone in an interactive terminal. That runs the official [Starter enrollment](https://www.chainguard.dev/docs/get-started/checks-and-workspaces) after validation. Review the terms for Checks and Workspaces in the prompts. Restrict the GitHub App to the intended repository. The separate Chainguard Develop connection is optional for Checks.
+
+### Manual setup and migration conventions
+
 1. Enable [Chainguard Checks](https://www.chainguard.dev/docs/chainguard/checks/getting-started) for your GitHub repository. Run `chainctl develop init` for your organization and grant the Chainguard App access to the target repository. Copy [ci.yaml](.chainguard/ci.yaml) and [witness.py](checks/witness.py) into the same paths in the target repository. The .chainguard directory is reserved for environment definitions and lockfiles. If you already have a configuration, merge the rollback-witness entry and its two packages into that configuration. Keep the script path intact.
 2. Use paired UTF-8 SQL files such as `001_users.up.sql` and `001_users.down.sql`. The numeric prefix controls order. Each directory is an independent migration history. Add `-- dialect: sqlite` to the first up file for explicit detection. A folder name containing sqlite, or SQLite indicators such as PRAGMA foreign_keys, AUTOINCREMENT or WITHOUT ROWID in an up file, also activate detection. Use `--sqlite` to force detection in a SQLite-only repository.
 3. The checker tries two rows per table with foreign keys filled in dependency order. For complex constraints, data-dependent cases or cycles, add `002_change.witness.sql` alongside the matching version. The fixture runs after the previous up files and before the new up file. Populate every existing user table with synthetic data. See the [refund fixture](migrations/002_note.witness.sql). Keep real user data out of fixtures.
@@ -53,6 +66,12 @@ ALTER TABLE orders DROP COLUMN note;
 ### Independent CI verification
 
 The [GitHub Actions workflow](.github/workflows/rollback.yml) runs the tests and the same checker. It also verifies the CLI download checksum and runs `chainctl checks validate .` without an account. A passing validation confirms the configuration format. To confirm hosted execution, open the Chainguard Checks (presubmit) result on a pull request and look for the rollback-witness job.
+
+### Rehearsal evidence
+
+The pre-event [refund rollback pull request](https://github.com/AUMANSH/rollback-witness/pull/1) has a [failing run](https://github.com/AUMANSH/rollback-witness/actions/runs/52650909560) and a [passing run](https://github.com/AUMANSH/rollback-witness/actions/runs/52651009993) in GitHub Actions. The first points to the table drop on line 7. The second retains all three refunds. These are development runs. An event-week Chainguard run is still needed.
+
+[Komal Kumari's regression PR](https://github.com/AUMANSH/rollback-witness/pull/3) covers wrong ownership. Two refunds total 2,950 paise both before and after rollback. The faulty SQL swaps the two parent IDs. Both foreign keys still resolve. The checker detects both missing original rows and both unexpected replacements. Run just this case with `python -B -m unittest -v test_witness.WitnessTests.test_refund_order_swap_with_unchanged_totals`.
 
 ## What gets checked
 
