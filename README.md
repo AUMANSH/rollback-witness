@@ -40,6 +40,38 @@ The [regression test](test_sequences.py) performs a real insert in each independ
 
 To exercise this protection in your own project, create two synthetic records in a `.witness.sql` fixture and delete the record with the largest generated ID before the upgrade. Run `python -B -m unittest -v test_sequences` in this repository to reproduce the example.
 
+### What about a refund issued after deployment?
+
+Suppose a release saves the original three refunds, then adds a reason field. A customer receives ₹125 while the new version is live. Restoring the saved copy on rollback erases that fourth refund. All original records survive and every foreign key still resolves.
+
+Add an optional [`002_reason.during.sql`](examples/sqlite-refunds/002_reason.during.sql) next to the migration pair. The Check runs the migration twice in separate in-memory databases.
+
+| Replay | Expected state before rollback | Restore the old copy | Drop only the new field |
+| --- | --- | --- | --- |
+| Baseline | 3 refunds | 3 survive, pass | 3 survive, pass |
+| With application writes | 4 refunds | 3 survive, fail | 4 survive, pass |
+
+Try the [repaired example](examples/sqlite-refunds) and the [regression suite](test_workloads.py) from the repository root.
+
+```sh
+python -I -B checks/witness.py examples/sqlite-refunds --all --ci
+python -B -m unittest -v test_workloads
+python -B benchmark_workloads.py
+```
+
+To reproduce the failure in a disposable copy, replace `002_reason.down.sql` in that example with the SQL below. Run the first command again. The workload replay reports a missing refund at the delete on line 2. The baseline passes.
+
+```sql
+-- Deliberate fault for the synthetic example
+DELETE FROM refunds;
+INSERT INTO refunds(id, order_id, amount_paise)
+SELECT id, order_id, amount_paise FROM refunds_before;
+ALTER TABLE refunds DROP COLUMN reason;
+DROP TABLE refunds_before;
+```
+
+The tests also cover a changed amount, a deletion and an order reassignment that preserves the total. The benchmark alternates 31 runs per configuration, checks every result against a warm-up and reports median and p95 times. It measures local discovery and replay for one migration, excluding interpreter startup, Git and hosted queue time.
+
 ## Try it
 
 From the repository root, use Python 3.11+ with SQLite 3.35+ and Git. No pip install, database credentials or network connection are needed.
@@ -87,7 +119,8 @@ Validation uses an installed `chainctl` or downloads a temporary CLI from `dl.en
 1. Enable [Chainguard Checks](https://www.chainguard.dev/docs/chainguard/checks/getting-started) for your GitHub repository. Run `chainctl develop init` for your organization and grant the Chainguard App access to the target repository. Copy [ci.yaml](.chainguard/ci.yaml) and [witness.py](checks/witness.py) into the same paths in the target repository. The .chainguard directory is reserved for environment definitions and lockfiles. If you already have a configuration, merge the rollback-witness entry and its two packages into that configuration. Keep the script path intact.
 2. Use paired UTF-8 SQL files such as `001_users.up.sql` and `001_users.down.sql`. The numeric prefix controls order. Each directory is an independent migration history. Add `-- dialect: sqlite` to the first up file for explicit detection. A folder name containing sqlite, or SQLite indicators such as PRAGMA foreign_keys, AUTOINCREMENT or WITHOUT ROWID in an up file, also activate detection. Use `--sqlite` to force detection in a SQLite-only repository.
 3. The checker tries two rows per table with foreign keys filled in dependency order. For complex constraints, data-dependent cases or cycles, add `002_change.witness.sql` alongside the matching version. The fixture runs after the previous up files and before the new up file. Populate every existing user table with synthetic data. See the [refund fixture](migrations/002_note.witness.sql). Keep real user data out of fixtures.
-4. Run `chainctl checks validate .` with the [Chainguard CLI](https://www.chainguard.dev/docs/chainguard/checks/chainctl-checks-reference), then open a pull request. The Check uses the Git base supplied by Chainguard, emits file annotations and a summary, and requests no network egress. The check environment installs Git and Python 3.13. No external services are required.
+4. Optionally add `002_change.during.sql` to exercise writes between upgrade and rollback. Use synthetic INSERT, UPDATE or DELETE statements without result sets. Complete any transactions in the same file. Schema changes, configuration statements and attached databases are rejected. A version without a workload runs once.
+5. Run `chainctl checks validate .` with the [Chainguard CLI](https://www.chainguard.dev/docs/chainguard/checks/chainctl-checks-reference), then open a pull request. The Check uses the Git base supplied by Chainguard, emits file annotations and a summary, and requests no network egress. The check environment installs Git and Python 3.13. No external services are required.
 
 ### Independent CI verification
 
@@ -103,7 +136,8 @@ The refund ownership test checks two refunds totaling 2,950 paise both before an
 
 ## What gets checked
 
-- **Scope.** On a PR, Git identifies the earliest changed migration or fixture per directory. Every affected version from there forward is rehearsed separately. Earlier up files rebuild the baseline. Without a base, all detected versions run. Use `--base <commit-id>` from the root to compare committed changes with HEAD.
+- **Scope.** On a PR, Git identifies the earliest changed migration or fixture per directory. Every affected version from there forward is rehearsed separately. A workload-only edit targets just its own version. Earlier up files rebuild the baseline. Without a base, all detected versions run. Use `--base <commit-id>` from the root to compare committed changes with HEAD.
+- **Workloads.** The second replay captures existing columns and retired ID counters after application writes. Its rollback must restore the original schema with that updated state. JSON counts migration versions once in `checked`. For a version with a workload, `runs` contains both results. The top-level result for the version reports the most severe outcome, with errors first and the baseline winning ties.
 - **Data.** Row order is irrelevant. The comparison preserves duplicate counts, nulls, blobs, and SQLite value types. Missing and unexpected rows are counted separately. Values are omitted from reports.
 - **Structure.** Columns, foreign keys, indexes, table definitions, views and triggers are compared. Each script must pass integrity and foreign-key checks. Each rehearsal runs in a new in-memory database.
 - **Retired IDs.** For AUTOINCREMENT tables whose rows and columns return intact, the checker flags a counter that falls below its previous value when that value exceeded the largest surviving key. Restoring the counter or advancing it passes. Ordinary INTEGER PRIMARY KEY tables have no equivalent history to check.
@@ -117,9 +151,9 @@ The refund ownership test checks two refunds totaling 2,950 paise both before an
 
 ## Boundaries
 
-This is a bounded sample, not a proof for every production row. The first migration starts with an empty schema. The Check tests pre-existing rows and does not simulate writes made between deployment and rollback. It treats intentional loss as a failure. SQL definition differences can include equivalent rewrites. Synthetic auto-generation is deliberately conservative. Use explicit fixtures for real domain constraints.
+Each rehearsal covers a bounded sample. The first migration starts with an empty schema. Workloads model a sequence of writes, without concurrent connections. Only data in the original tables and columns is expected to survive. If an upgrade removes or renames them, transforms their sampled values or leaves temporary tables or views, the workload reports incomplete coverage. It cannot infer how to translate writes between storage formats. Intentional loss also triggers findings. SQL definition differences can include equivalent rewrites. Use explicit fixtures for real domain constraints.
 
-Use SQL that runs on SQLite with foreign keys enabled. The engine rejects attached databases, virtual-table creation, extension loading, disabling foreign keys and most configuration pragmas. SQL size is capped at 512 kB per file, with 10,000 rows per snapshot, 600 statements per rehearsal, 100 targets per run and a 12-second SQLite progress budget per target. The job timeout is three minutes. Use an isolated runner for untrusted changes. A pull request can change the checker itself, so review changes to the CI directory.
+Use SQL that runs on SQLite with foreign keys enabled. The engine rejects attached databases, virtual-table creation, extension loading, disabling foreign keys and most configuration pragmas. SQL size is capped at 512 kB per file, with 10,000 rows per snapshot, 600 statements per rehearsal, 100 targets per run and a 12-second SQLite progress budget per replay. The job timeout is three minutes. Use an isolated runner for untrusted changes. A pull request can change the checker itself, so review changes to the CI directory.
 
 ## Development and attribution
 

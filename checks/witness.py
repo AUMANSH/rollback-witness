@@ -11,12 +11,13 @@ import subprocess
 import sys
 import time
 
-PATTERN = re.compile(r"^(\d+)(?:[_-][^/]+)?\.(up|down|witness)\.sql$")
+PATTERN = re.compile(r"^(\d+)(?:[_-][^/]+)?\.(up|down|witness|during)\.sql$")
 DIALECT = re.compile(r"(?im)^\s*--\s*dialect\s*:\s*sqlite\b|^\s*pragma\s+foreign_keys\b|\bAUTOINCREMENT\b|\bWITHOUT\s+ROWID\b")
 IGNORE = {".git", ".chainguard", "node_modules", ".venv", "vendor", "__pycache__", ".witness"}
 MAX_BYTES = 512_000
 MAX_ROWS = 10000
 MAX_STEPS = 600
+EXIT = {"pass": 0, "fail": 1, "error": 2}
 
 
 class Problem(Exception):
@@ -45,6 +46,19 @@ def guard(action, arg, value, database, source):
     return sql.SQLITE_OK
 
 
+def workload_guard(action, arg, value, database, source):
+    """Keep the normal guards and allow application writes only in main."""
+    if guard(action, arg, value, database, source) != sql.SQLITE_OK:
+        return sql.SQLITE_DENY
+    if action in (sql.SQLITE_INSERT, sql.SQLITE_UPDATE, sql.SQLITE_DELETE):
+        if database == "main" and not (arg or "").lower().startswith("sqlite_"):
+            return sql.SQLITE_OK
+    elif action in (sql.SQLITE_READ, sql.SQLITE_SELECT, sql.SQLITE_FUNCTION,
+                    sql.SQLITE_RECURSIVE, sql.SQLITE_TRANSACTION):
+        return sql.SQLITE_OK
+    return sql.SQLITE_DENY
+
+
 def database():
     db = sql.connect(":memory:", isolation_level=None)
     db.executescript("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;"
@@ -61,25 +75,22 @@ def database():
 
 
 def statements(text):
-    """SQLite understands quoted semicolons, trigger bodies and comments."""
-    start = None
-    for line, raw in enumerate(text.splitlines(keepends=True), 1):
-        if start is None:
-            buf = ""
-        for ch in raw:
-            buf += ch
-            if ch == ";" and sql.complete_statement(buf):
-                if start is not None or buf.strip() != ";":
-                    yield start or line, buf
-                buf, start = "", None
-        if start is None:
-            clean = re.sub(r"/\*.*?\*/|--[^\n]*", "", buf, flags=re.S).strip()
-            if clean and not clean.startswith("/*"):
-                start = line
-            elif "/*" in buf and "*/" not in buf:
-                start = line
-    if start is not None:
-        yield start, buf
+    """Skip leading comments for line attribution. SQLite splits trigger bodies."""
+    trivia = re.compile(r"\s+|;+|--[^\n]*|/\*.*?(?:\*/|\Z)", re.S)
+    offset, line = 0, 1
+    while offset < len(text):
+        skip = trivia.match(text, offset)
+        if skip:
+            line += text.count("\n", offset, skip.end())
+            offset = skip.end()
+            continue
+        end = text.find(";", offset)
+        while end >= 0 and not sql.complete_statement(text[offset:end + 1]):
+            end = text.find(";", end + 1)
+        end = len(text) if end < 0 else end + 1
+        yield line, text[offset:end]
+        line += text.count("\n", offset, end)
+        offset = end
 
 
 def read(path):
@@ -152,12 +163,12 @@ def snapshot(db, projection=None):
         if projection is not None:
             if name not in projection:
                 continue
-            available = {r[1] for r in db.execute(f"PRAGMA table_xinfo({quote(name)})")}
+            available = {r[1] for r in db.execute(f"PRAGMA main.table_xinfo({quote(name)})")}
             if not set(projection[name]).issubset(available):
                 continue
             cols = ",".join(map(quote, projection[name]))
         bag = Counter()
-        for row in db.execute(f"SELECT {cols} FROM {quote(name)}"):
+        for row in db.execute(f"SELECT {cols} FROM main.{quote(name)}"):
             n += 1
             if n > MAX_ROWS:
                 raise Problem("Fixture exceeds the 10,000-row rehearsal limit.")
@@ -227,10 +238,11 @@ def integrity(db):
         raise Problem("SQLite integrity check failed.")
 
 
-def rehearse(history, pair, root):
+def replay(history, pair, root, scenario):
     file, line, stage = pair["up"], 1, "baseline"
     out = dict(status="pass", path=file.relative_to(root).as_posix(), line=1,
-               version=file.name[:-7], rows={}, issues=[], stage=stage)
+               version=file.name[:-7], migration=file.relative_to(root).as_posix()[:-7],
+               rows={}, issues=[], stage=stage, scenario=scenario)
     steps = 0
     with closing(database()) as db:
         def run(path, phase, observe=None):
@@ -240,10 +252,14 @@ def rehearse(history, pair, root):
                 steps += 1
                 if steps > MAX_STEPS:
                     raise Problem("Exceeded the rehearsal statement limit.")
-                db.execute(statement)
+                cursor = db.execute(statement)
+                if phase == "during" and cursor.description is not None:
+                    raise Problem("Workloads accept data changes without result sets.")
+                cursor.close()
                 if observe:
                     observe(path, line)
-            integrity(db)
+            if phase != "during":
+                integrity(db)
 
         try:
             for earlier in history:
@@ -282,7 +298,27 @@ def rehearse(history, pair, root):
                         else:
                             counter_locations.setdefault(name, (path, number, stage))
 
-            run(pair["up"], "up", trace)
+            if scenario == "workload":
+                # The quiet replay checks upgrade loss independently. Take the
+                # second checkpoint after the new release has accepted writes.
+                run(pair["up"], "up")
+                if db.execute("SELECT 1 FROM sqlite_temp_schema WHERE type IN ('view','table')").fetchone():
+                    raise Problem("Remove temporary tables and views before the workload.")
+                upgraded = snapshot(db, projection)
+                if not projection or set(upgraded) != set(projection):
+                    raise Problem("Workload requires every original table and column after upgrade.")
+                if upgraded != before:
+                    raise Problem("Upgrade changes original row values. Cannot infer how to translate later writes.")
+                db.set_authorizer(workload_guard)
+                try:
+                    run(pair["during"], "during")
+                finally:
+                    db.set_authorizer(guard)
+                integrity(db)
+                before = snapshot(db, projection)
+                counters = retired_ids(db, definitions)
+            else:
+                run(pair["up"], "up", trace)
             run(pair["down"], "down", trace)
             after, restored = snapshot(db), schema(db)
             out["integrity"] = "ok"
@@ -297,8 +333,15 @@ def rehearse(history, pair, root):
                     if lost and not added:
                         hint = ("Check cascading deletes and filters. Prefer an in-place ALTER TABLE "
                                 "when possible, or preserve and restore dependent rows.")
+                    code = "row_change" if lost and added else "missing" if lost else "unexpected"
+                    if scenario == "workload":
+                        hint = {
+                            "row_change": "Retain current values and parent keys instead of older versions.",
+                            "missing": "Keep writes made after deployment. Avoid restoring an old snapshot.",
+                            "unexpected": "Check whether rollback restored rows deleted after deployment.",
+                        }[code]
                     out["issues"].append(dict(path=where.relative_to(root).as_posix(), line=number,
-                        stage=phase, table=name, message=f"{name}: {lost} row(s) missing, "
+                        stage=phase, code=code, table=name, message=f"{name}: {lost} row(s) missing, "
                         f"{added} unexpected after rollback. " + hint))
             for name, (where, number, phase) in counter_locations.items():
                 # When rows or columns differ, report that drift instead of inferring
@@ -314,7 +357,8 @@ def rehearse(history, pair, root):
             for key in sorted(set(definitions) | set(restored)):
                 if definitions.get(key) != restored.get(key):
                     out["issues"].append(dict(path=file.relative_to(root).as_posix(), line=line,
-                        stage="down", message=f"Schema drift in {key[1]}. Restore its original definition."))
+                        stage="down", code="schema_drift",
+                        message=f"Schema drift in {key[1]}. Restore its original definition."))
             if out["issues"]:
                 out["status"] = "fail"
                 out.update({k: out["issues"][0][k] for k in ("path", "line", "stage")})
@@ -325,8 +369,23 @@ def rehearse(history, pair, root):
                 f"{getattr(exc, 'sqlite_errorname', type(exc).__name__)} during {stage}. "
                 "Check SQLite syntax, constraints, fixture coverage and restricted operations.")
             out.update(status="error", path=file.relative_to(root).as_posix(), line=line, stage=stage)
-            out["issues"].append(dict(path=out["path"], line=line, stage=stage, message=message))
+            out["issues"].append(dict(path=out["path"], line=line, stage=stage,
+                                      code="incomplete", message=message))
+    for issue in out["issues"]:
+        issue["scenario"] = scenario
     return out
+
+
+def rehearse(history, pair, root):
+    """Keep one result per version, with the most severe outcome at the top."""
+    baseline = replay(history, pair, root, "baseline")
+    if "during" not in pair:
+        return baseline
+    workload = replay(history, pair, root, "workload")
+    runs = [baseline, workload]
+    decisive = max(runs, key=lambda run: EXIT[run["status"]])
+    return {**decisive, "runs": runs}
+
 
 def changes(base):
     if not base:
@@ -364,7 +423,12 @@ def discover(root, changed, force):
         if not force and "sqlite" not in folder.relative_to(root).as_posix().lower():
             if not any(DIALECT.search(read(p)) for p in files.values() if p.is_file() and p.name.endswith(".up.sql")):
                 continue
-        first = min(int(PATTERN.fullmatch(p.name)[1]) for p in touched)
+        # Workloads are version-local. Only schema history can change the
+        # starting state of a later migration.
+        workloads = {int(PATTERN.fullmatch(p.name)[1]) for p in touched
+                     if p.name.endswith(".during.sql")}
+        first = min((int(PATTERN.fullmatch(p.name)[1]) for p in touched
+                     if not p.name.endswith(".during.sql")), default=float("inf"))
         versions = defaultdict(dict)
         for name, path in files.items():
             ver, role = PATTERN.fullmatch(name).groups()
@@ -377,11 +441,12 @@ def discover(root, changed, force):
         history = []
         for version, pair in sorted(versions.items()):
             path = next(iter(pair.values()))
-            if "up" not in pair or (version >= first and "down" not in pair):
+            targeted = version >= first or version in workloads
+            if "up" not in pair or ((targeted or "during" in pair) and "down" not in pair):
                 raise Problem(f"{path.relative_to(root)} needs matching up.sql and down.sql files.")
             if len({p.name.rsplit('.', 2)[0] for p in pair.values()}) > 1:
                 raise Problem(f"{path.relative_to(root)} has mismatched filenames for this version.")
-            if version >= first:
+            if targeted:
                 yield history.copy(), pair
             history.append(pair["up"])
 
@@ -403,32 +468,37 @@ def safe(value):
 
 
 def display(results, ci):
-    for result in results:
+    runs = [run for result in results for run in result.get("runs", (result,))]
+    for result in runs:
         print(f"{result['status'].upper()}  {safe(result['path'])}:{result['line']}  "
-              f"({result.get('seed', 'incomplete')} rehearsal)")
+              f"({result['scenario']}, {result.get('seed', 'incomplete')} rehearsal)")
         for table, counts in result["rows"].items():
             print(f"  {safe(table)}  {counts['before']} -> {counts['after']}  "
                   f"missing {counts['removed']}, unexpected {counts['added']}")
         for issue in result["issues"][:15]:
-            msg = safe(issue["message"])
+            msg = safe(f"{issue['scenario']}/{issue['stage']}: {issue['message']}")
             path = safe(issue["path"])
             print(f"  {path}:{issue['line']} [{issue['stage']}] {msg}")
             if ci:
                 print(f"::error file={path.replace(',', '%2C').replace(':', '%3A')},line={issue['line']}::{msg}")
     if ci and results:
         print("::sandbox-summary::")
-        print("### Rollback Witness\n\nMigration | Result | Missing | Unexpected\n---|---|---:|---:")
-        for item in results:
+        print("### Rollback Witness\n\nMigration | Replay | Result | Missing | Unexpected\n---|---|---|---:|---:")
+        for item in runs:
             rows = list(item["rows"].values())
             counts = [str(sum(r[k] for r in rows)) if item["status"] != "error" else "?"
                       for k in ("removed", "added")]
-            print(f"`{safe(item['version'])}` | {item['status'].upper()} | {' | '.join(counts)}")
-        for item in results:
+            print(f"`{safe(item['migration'])}` | {item['scenario']} | "
+                  f"{item['status'].upper()} | {' | '.join(counts)}")
+        for item in runs:
             for issue in item["issues"]:
                 if issue.get("code") == "sequence_regression":
                     print(f"\n**ID reuse risk** in `{safe(issue['table'])}` at "
                           f"`{safe(issue['path'])}:{issue['line']}`. The row counts still match.")
-        print("\nOnly synthetic fixtures and migration-defined rows were compared. No row values are logged.")
+                elif issue.get("code") in {"row_change", "missing", "unexpected"}:
+                    print(f"\n**{item['scenario']}** at `{safe(issue['path'])}:{issue['line']}` "
+                          f"{safe(issue['message'])}")
+        print("\nOnly synthetic data and migration-defined rows were compared. No row values are logged.")
         print("::end-sandbox-summary::")
 
 
@@ -447,7 +517,7 @@ def main():
         if base and Path(args.root).resolve() != Path.cwd().resolve():
             raise Problem("Use a Git base only from the repository root.")
         found = check(args.root, changes(base), args.sqlite)
-        code = max(({"pass": 0, "fail": 1, "error": 2}[r["status"]] for r in found), default=0)
+        code = max((EXIT[r["status"]] for r in found), default=0)
         if args.json:
             print(json.dumps({"format": 1, "checked": len(found), "results": found}, ensure_ascii=True))
         else:

@@ -1,0 +1,2 @@
+INSERT INTO orders VALUES(7), (8);
+INSERT INTO refunds VALUES(21, 7, 1250), (22, 7, 1700), (23, 7, 2250);
