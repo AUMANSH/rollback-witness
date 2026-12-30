@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parent
-CLI = ROOT / ".chainguard" / "witness.py"
+CLI = ROOT / "checks" / "witness.py"
 spec = importlib.util.spec_from_file_location("witness", CLI)
 rw = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(rw)
@@ -189,7 +189,7 @@ class WitnessTests(unittest.TestCase):
                 stderr=subprocess.STDOUT, text=True).strip()
 
         self.fixture()
-        dest = self.root / ".chainguard"
+        dest = self.root / "checks"
         shutil.copytree(CLI.parent, dest)
         cli = dest / "witness.py"
         git("init", "-q", "-b", "main")

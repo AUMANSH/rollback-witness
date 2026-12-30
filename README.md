@@ -19,9 +19,9 @@ A store adds a note to each order. To reverse the change, a migration copies the
 From the repository root, use Python 3.11+ with SQLite 3.35+ and Git. No pip install, database credentials or network connection are needed.
 
 ```sh
-python -I -B .chainguard/witness.py --all
+python -I -B checks/witness.py --all
 python -B -m unittest -v
-python -I -B .chainguard/witness.py --all --json
+python -I -B checks/witness.py --all --json
 ```
 
 The committed migration is safe. The regression test copies it into a temporary directory, plants the parent-table rebuild, checks the exact failure and repairs the SQL. To see the failure on a branch, replace `migrations/002_note.down.sql` with the following intentionally faulty SQL. Use this only on the synthetic example.
@@ -45,10 +45,14 @@ ALTER TABLE orders DROP COLUMN note;
 
 ## Install in another project
 
-1. Enable [Chainguard Checks](https://www.chainguard.dev/docs/chainguard/checks/getting-started) for your GitHub repository. Copy the **.chainguard** directory into its root. If you already have a configuration, merge the rollback-witness entry and its two packages into that configuration. Keep the script path intact.
+1. Enable [Chainguard Checks](https://www.chainguard.dev/docs/chainguard/checks/getting-started) for your GitHub repository. Run `chainctl develop init` for your organization and grant the Chainguard App access to the target repository. Copy [ci.yaml](.chainguard/ci.yaml) and [witness.py](checks/witness.py) into the same paths in the target repository. The .chainguard directory is reserved for environment definitions and lockfiles. If you already have a configuration, merge the rollback-witness entry and its two packages into that configuration. Keep the script path intact.
 2. Use paired UTF-8 SQL files such as `001_users.up.sql` and `001_users.down.sql`. The numeric prefix controls order. Each directory is an independent migration history. Add `-- dialect: sqlite` to the first up file for explicit detection. A folder name containing sqlite, or SQLite indicators such as PRAGMA foreign_keys, AUTOINCREMENT or WITHOUT ROWID in an up file, also activate detection. Use `--sqlite` to force detection in a SQLite-only repository.
 3. The checker tries two rows per table with foreign keys filled in dependency order. For complex constraints, data-dependent cases or cycles, add `002_change.witness.sql` alongside the matching version. The fixture runs after the previous up files and before the new up file. Populate every existing user table with synthetic data. See the [refund fixture](migrations/002_note.witness.sql). Keep real user data out of fixtures.
 4. Run `chainctl checks validate .` with the [Chainguard CLI](https://www.chainguard.dev/docs/chainguard/checks/chainctl-checks-reference), then open a pull request. The Check uses the Git base supplied by Chainguard, emits file annotations and a summary, and requests no network egress. The check environment installs Git and Python 3.13. No external services are required.
+
+### Independent CI verification
+
+The [GitHub Actions workflow](.github/workflows/rollback.yml) runs the tests and the same checker. It also verifies the CLI download checksum and runs `chainctl checks validate .` without an account. A passing validation confirms the configuration format. To confirm hosted execution, open the Chainguard Checks (presubmit) result on a pull request and look for the rollback-witness job.
 
 ## What gets checked
 
