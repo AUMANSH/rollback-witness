@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 
 
@@ -105,14 +106,30 @@ def download(directory):
     return path
 
 
+def cleanup_cli(directory):
+    """Retry transient Windows sharing locks after chainctl exits."""
+    for delay in (0.1, 0.2, 0.4, 0.8, 1.6):
+        try:
+            directory.cleanup()
+            return
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 32:
+                raise
+            time.sleep(delay)
+    directory.cleanup()
+
+
 @contextmanager
 def cli():
     existing = shutil.which("chainctl")
     if existing:
         yield Path(existing).resolve()
     else:
-        with tempfile.TemporaryDirectory(prefix="rollback-witness-") as temp:
-            yield download(temp)
+        temp = tempfile.TemporaryDirectory(prefix="rollback-witness-")
+        try:
+            yield download(temp.name)
+        finally:
+            cleanup_cli(temp)
 
 
 def main(argv=None):

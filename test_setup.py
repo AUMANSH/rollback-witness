@@ -86,6 +86,41 @@ class SetupTests(unittest.TestCase):
                     raise RuntimeError("interrupted")
             self.assertEqual(os.environ["PATH"], "unrelated")
 
+    @staticmethod
+    def sharing_error():
+        exc = PermissionError("CLI is still in use")
+        exc.winerror = 32
+        return exc
+
+    def test_windows_cli_cleanup_retries_only_the_cleanup(self):
+        with patch.object(setup.shutil, "which", side_effect=lambda n: "git" if n == "git" else None), \
+             patch.object(setup.tempfile, "TemporaryDirectory") as create, \
+             patch.object(setup, "download", return_value=Path("chainctl.exe")) as download, \
+             patch.object(setup.subprocess, "run") as run, patch.object(setup.time, "sleep") as sleep:
+            cleanup = create.return_value.cleanup
+            cleanup.side_effect = [self.sharing_error(), self.sharing_error(), None]
+            self.assertEqual(setup.main(["validate"]), 0)
+            self.assertEqual(cleanup.call_count, 3)
+            self.assertEqual(sleep.call_count, 2)
+            download.assert_called_once()
+            run.assert_called_once()
+
+    def test_persistent_lock_is_reported_and_retry_is_bounded(self):
+        folder = unittest.mock.Mock()
+        folder.cleanup.side_effect = self.sharing_error()
+        with patch.object(setup.time, "sleep") as pause, self.assertRaises(PermissionError):
+            setup.cleanup_cli(folder)
+        self.assertEqual(folder.cleanup.call_count, 6)
+        self.assertEqual(pause.call_count, 5)
+
+    def test_cleanup_does_not_swallow_other_errors(self):
+        folder = unittest.mock.Mock()
+        folder.cleanup.side_effect = PermissionError("Access denied")
+        with patch.object(setup.time, "sleep") as pause, self.assertRaises(PermissionError):
+            setup.cleanup_cli(folder)
+        pause.assert_not_called()
+        folder.cleanup.assert_called_once()
+
     def test_validation_never_logs_in(self):
         with patch.object(setup, "cli", return_value=contextlib.nullcontext("chainctl")), \
              patch.object(setup.subprocess, "run") as run:
