@@ -94,6 +94,34 @@ def tables(db):
         "AND name NOT GLOB 'sqlite_*' ORDER BY name")]
 
 
+def sequences(db):
+    """Read SQLite's AUTOINCREMENT counters without logging any ID values."""
+    if not db.execute("SELECT 1 FROM main.sqlite_schema WHERE name='sqlite_sequence'").fetchone():
+        return {}
+    result = {}
+    for name, counter in db.execute("SELECT name, seq FROM main.sqlite_sequence"):
+        if not isinstance(name, str) or name in result or type(counter) is not int:
+            raise Problem("Invalid or duplicate AUTOINCREMENT state. Check sqlite_sequence.")
+        result[name] = counter
+    return result
+
+
+def retired_ids(db, definitions):
+    """Track only high-water marks above the largest surviving integer key."""
+    tracked = {}
+    for name, counter in sequences(db).items():
+        if ("table", name) not in definitions:
+            continue
+        cols = definitions["table", name][0]
+        pk = next((col[1] for col in cols if col[5] == 1 and col[2].upper() == "INTEGER"), None)
+        if pk is None:
+            continue
+        largest, = db.execute(f"SELECT max({quote(pk)}) FROM main.{quote(name)}").fetchone()
+        if counter > max(0, largest or 0):
+            tracked[name] = counter
+    return tracked
+
+
 def schema(db):
     """Column, key, index, view, trigger and table constraint definitions."""
     meta = {}
@@ -232,6 +260,8 @@ def rehearse(history, pair, root):
             if before and any(not bag for bag in before.values()):
                 raise Problem("An empty baseline table would hide data loss. Populate it in the fixture.")
             locations = {}
+            counters = retired_ids(db, definitions)
+            counter_locations = {}
             # A new column changes tuple width, even when every old value is
             # preserved. Trace only the baseline columns until the final diff.
             projection = {name: [r[1] for r in definitions["table", name][0]]
@@ -244,6 +274,13 @@ def rehearse(history, pair, root):
                         locations.pop(name, None)
                     else:
                         locations.setdefault(name, (path, number, stage))
+                if counters:
+                    current = sequences(db)
+                    for name, limit in counters.items():
+                        if current.get(name, 0) >= limit:
+                            counter_locations.pop(name, None)
+                        else:
+                            counter_locations.setdefault(name, (path, number, stage))
 
             run(pair["up"], "up", trace)
             run(pair["down"], "down", trace)
@@ -263,6 +300,17 @@ def rehearse(history, pair, root):
                     out["issues"].append(dict(path=where.relative_to(root).as_posix(), line=number,
                         stage=phase, table=name, message=f"{name}: {lost} row(s) missing, "
                         f"{added} unexpected after rollback. " + hint))
+            for name, (where, number, phase) in counter_locations.items():
+                # When rows or columns differ, report that drift instead of inferring
+                # the next ID from a baseline that no longer represents this table.
+                if (before[name] != after.get(name)
+                        or definitions["table", name] != restored.get(("table", name))):
+                    continue
+                out["issues"].append(dict(path=where.relative_to(root).as_posix(), line=number,
+                    stage=phase, table=name, code="sequence_regression",
+                    message=f"{name}: AUTOINCREMENT moved backwards. The next insert can reuse "
+                            "a retired ID. Alter the table in place or preserve its original "
+                            "sqlite_sequence high-water mark during the rebuild."))
             for key in sorted(set(definitions) | set(restored)):
                 if definitions.get(key) != restored.get(key):
                     out["issues"].append(dict(path=file.relative_to(root).as_posix(), line=line,
@@ -375,6 +423,11 @@ def display(results, ci):
             counts = [str(sum(r[k] for r in rows)) if item["status"] != "error" else "?"
                       for k in ("removed", "added")]
             print(f"`{safe(item['version'])}` | {item['status'].upper()} | {' | '.join(counts)}")
+        for item in results:
+            for issue in item["issues"]:
+                if issue.get("code") == "sequence_regression":
+                    print(f"\n**ID reuse risk** in `{safe(issue['table'])}` at "
+                          f"`{safe(issue['path'])}:{issue['line']}`. The row counts still match.")
         print("\nOnly synthetic fixtures and migration-defined rows were compared. No row values are logged.")
         print("::end-sandbox-summary::")
 
