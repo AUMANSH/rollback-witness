@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter, defaultdict
 from contextlib import closing
+from itertools import zip_longest
 import json
 import os
 from pathlib import Path
@@ -12,11 +13,15 @@ import sys
 import time
 
 PATTERN = re.compile(r"^(\d+)(?:[_-][^/]+)?\.(up|down|witness|during)\.sql$")
+DIRECTORY = re.compile(r"^(\d{4}-\d{2}-\d{2}-\d{6}|\d+)(?:_[^/]+)?$")
+ROLE = re.compile(r"^(up|down|witness|during)\.sql$")
 DIALECT = re.compile(r"(?im)^\s*--\s*dialect\s*:\s*sqlite\b|^\s*pragma\s+foreign_keys\b|\bAUTOINCREMENT\b|\bWITHOUT\s+ROWID\b")
 IGNORE = {".git", ".chainguard", "node_modules", ".venv", "vendor", "__pycache__", ".witness"}
 MAX_BYTES = 512_000
 MAX_ROWS = 10000
 MAX_STEPS = 600
+MAX_PROBES = 6
+MAX_PROBES_TOTAL = 48
 EXIT = {"pass": 0, "fail": 1, "error": 2}
 
 
@@ -238,11 +243,55 @@ def integrity(db):
         raise Problem("SQLite integrity check failed.")
 
 
-def replay(history, pair, root, scenario):
+def candidates(definitions):
+    """Yield single-statement writes using only identifiers and fixed expressions."""
+    by_table = []
+    for (kind, name), meta in definitions.items():
+        if kind != "table":
+            continue
+        cols, references = meta
+        keys = [col for col in cols if col[5]]
+        if len(keys) != 1:
+            continue
+        key = keys[0][1]
+        table, pk = quote(name), quote(key)
+        target = f" FROM {table} WHERE {pk} IS NOT NULL ORDER BY {pk} LIMIT 1"
+        where = f" WHERE {pk} = (SELECT {pk}{target})"
+        foreign = {fk[3].casefold() for fk in references}
+        writable = [col for col in cols if not col[5] and not col[6]]
+        attempts = []
+        for _, column, storage, *_ in writable:
+            if column.casefold() in foreign:
+                continue
+            field = quote(column)
+            storage = storage.upper()
+            if any(token in storage for token in ("INT", "REAL", "NUM", "DEC", "FLOA", "DOUB")):
+                expr = f"{field} + 1"
+            elif any(token in storage for token in ("TEXT", "CHAR", "CLOB")):
+                expr = f"{field} || '_rw'"
+            else:
+                continue
+            attempts.append(("update", name, column, f"UPDATE {table} SET {field} = {expr}{where};"))
+        if keys[0][2].upper() == "INTEGER":
+            fields = ", ".join(quote(col[1]) for col in writable)
+            tail = f"({fields}) SELECT {fields}{target}" if fields else "DEFAULT VALUES"
+            attempts.insert(1, ("insert", name, None, f"INSERT INTO {table} {tail};"))
+        attempts.insert(2, ("delete", name, None, f"DELETE FROM {table}{where};"))
+        by_table.append(attempts)
+    # Give other tables a chance before trying a second write on the first.
+    for round_ in zip_longest(*by_table):
+        yield from (plan for plan in round_ if plan)
+
+
+def replay(history, pair, root, scenario, *, plans=None, probe=None):
     file, line, stage = pair["up"], 1, "baseline"
+    stem = file.parent if file.name == "up.sql" else file.with_name(file.name[:-7])
     out = dict(status="pass", path=file.relative_to(root).as_posix(), line=1,
-               version=file.name[:-7], migration=file.relative_to(root).as_posix()[:-7],
+               version=stem.name, migration=stem.relative_to(root).as_posix(),
                rows={}, issues=[], stage=stage, scenario=scenario)
+    if probe:
+        action, table, column, command = probe
+        out["probe"] = dict(operation=action, table=table, column=column)
     steps = 0
     with closing(database()) as db:
         def run(path, phase, observe=None):
@@ -298,7 +347,7 @@ def replay(history, pair, root, scenario):
                         else:
                             counter_locations.setdefault(name, (path, number, stage))
 
-            if scenario == "workload":
+            if scenario in {"workload", "probe"}:
                 # The quiet replay checks upgrade loss independently. Take the
                 # second checkpoint after the new release has accepted writes.
                 run(pair["up"], "up")
@@ -311,14 +360,29 @@ def replay(history, pair, root, scenario):
                     raise Problem("Upgrade changes original row values. Cannot infer how to translate later writes.")
                 db.set_authorizer(workload_guard)
                 try:
-                    run(pair["during"], "during")
+                    if probe:
+                        stage = "probe"
+                        if steps >= MAX_STEPS:
+                            raise Problem("Exceeded the rehearsal statement limit.")
+                        steps += 1
+                        try:
+                            db.execute(command).close()
+                        except sql.IntegrityError:
+                            return {"skipped": "constraint"}
+                    else:
+                        run(pair["during"], "during")
                 finally:
                     db.set_authorizer(guard)
                 integrity(db)
                 before = snapshot(db, projection)
                 counters = retired_ids(db, definitions)
+                if probe and before == upgraded:
+                    return {"skipped": "unchanged"}
             else:
                 run(pair["up"], "up", trace)
+                if plans is not None and before and not locations and not db.execute(
+                        "SELECT 1 FROM sqlite_temp_schema WHERE type IN ('view','table')").fetchone():
+                    plans.extend(candidates(definitions))
             run(pair["down"], "down", trace)
             after, restored = snapshot(db), schema(db)
             out["integrity"] = "ok"
@@ -334,7 +398,7 @@ def replay(history, pair, root, scenario):
                         hint = ("Check cascading deletes and filters. Prefer an in-place ALTER TABLE "
                                 "when possible, or preserve and restore dependent rows.")
                     code = "row_change" if lost and added else "missing" if lost else "unexpected"
-                    if scenario == "workload":
+                    if scenario in {"workload", "probe"}:
                         hint = {
                             "row_change": "Retain current values and parent keys instead of older versions.",
                             "missing": "Keep writes made after deployment. Avoid restoring an old snapshot.",
@@ -376,15 +440,44 @@ def replay(history, pair, root, scenario):
     return out
 
 
-def rehearse(history, pair, root):
+def rehearse(history, pair, root, *, budget=None, exports=None):
     """Keep one result per version, with the most severe outcome at the top."""
-    baseline = replay(history, pair, root, "baseline")
-    if "during" not in pair:
+    plans = [] if budget is not None else None
+    baseline = replay(history, pair, root, "baseline", plans=plans)
+    runs = [baseline]
+    if "during" in pair:
+        runs.append(replay(history, pair, root, "workload"))
+    if plans is None and len(runs) == 1:
         return baseline
-    workload = replay(history, pair, root, "workload")
-    runs = [baseline, workload]
+    extras = {}
+    if plans is not None:
+        summary = dict(planned=len(plans), attempted=0, rejected=0, unchanged=0, tested=0)
+        extras["probes"] = summary
+        if any(run["status"] != "pass" for run in runs):
+            summary["stop"] = "earlier finding"
+        elif not plans:
+            summary["stop"] = "no eligible table"
+        else:
+            for plan in plans:
+                if (summary["attempted"] >= MAX_PROBES or budget["left"] <= 0
+                        or time.monotonic() >= budget["deadline"]):
+                    summary["stop"] = "budget"
+                    break
+                summary["attempted"] += 1
+                budget["left"] -= 1
+                run = replay(history, pair, root, "probe", probe=plan)
+                if "skipped" in run:
+                    summary["rejected" if run["skipped"] == "constraint" else "unchanged"] += 1
+                    continue
+                runs.append(run)
+                summary["tested"] += 1
+                if run["status"] != "pass":
+                    summary["stop"] = "finding"
+                    if exports is not None and run["status"] == "fail" and not exports:
+                        exports.append(plan[3])
+                    break
     decisive = max(runs, key=lambda run: EXIT[run["status"]])
-    return {**decisive, "runs": runs}
+    return {**decisive, "runs": runs, **extras}
 
 
 def changes(base):
@@ -400,66 +493,88 @@ def changes(base):
         raise Problem("Cannot read the Git base. Fetch the base commit or run locally with --all.") from exc
 
 
+def identify(path, root):
+    """Normalize paired files and numbered folders while retaining actual paths."""
+    match = PATTERN.fullmatch(path.name)
+    if match:
+        version, role = match.groups()
+        return path.parent, version, path.name.rsplit(".", 2)[0], role, "pair"
+    folder, role = DIRECTORY.fullmatch(path.parent.name), ROLE.fullmatch(path.name)
+    if path.parent != root and folder and role:
+        return path.parent.parent, folder[1].replace("-", ""), path.parent.name, role[1], "folder"
+    return None
+
+
 def discover(root, changed, force):
     """Select changed versions and replay dependent versions in order."""
     groups = defaultdict(dict)
+
+    def collect(path):
+        info = identify(path, root)
+        if info:
+            folder, version, stem, role, layout = info
+            groups[folder][path] = version, stem, role, layout
+
     for folder, dirs, files in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d not in IGNORE and not (Path(folder) / d).is_symlink())
         for filename in sorted(files):
-            m = PATTERN.fullmatch(filename)
-            if m:
-                groups[Path(folder)][filename] = Path(folder) / filename
-    if changed is not None:
-        for rel in changed:
-            p = root / rel
-            if PATTERN.fullmatch(p.name) and not set(Path(rel).parts) & IGNORE and not p.exists():
-                if not p.parent.resolve().is_relative_to(root):
-                    raise Problem("Changed migration path leaves the repository.")
-                groups[p.parent][p.name] = p
+            if filename.endswith(".sql"):
+                collect(Path(folder) / filename)
+    for rel in sorted(changed or ()):
+        path = root / rel
+        if not set(Path(rel).parts) & IGNORE and identify(path, root) and not path.exists():
+            if not path.parent.resolve().is_relative_to(root):
+                raise Problem("Changed migration path leaves the repository.")
+            collect(path)
+
     for folder, files in groups.items():
-        touched = [p for p in files.values() if changed is None or p.relative_to(root).as_posix() in changed]
-        if not touched:
+        edits = [info for path, info in files.items()
+                 if changed is None or path.relative_to(root).as_posix() in changed]
+        if not edits:
             continue
         if not force and "sqlite" not in folder.relative_to(root).as_posix().lower():
-            if not any(DIALECT.search(read(p)) for p in files.values() if p.is_file() and p.name.endswith(".up.sql")):
+            if not any(role == "up" and p.is_file() and DIALECT.search(read(p))
+                       for p, (_, _, role, _) in files.items()):
                 continue
-        # Workloads are version-local. Only schema history can change the
-        # starting state of a later migration.
-        workloads = {int(PATTERN.fullmatch(p.name)[1]) for p in touched
-                     if p.name.endswith(".during.sql")}
-        first = min((int(PATTERN.fullmatch(p.name)[1]) for p in touched
-                     if not p.name.endswith(".during.sql")), default=float("inf"))
         versions = defaultdict(dict)
-        for name, path in files.items():
-            ver, role = PATTERN.fullmatch(name).groups()
+        labels = defaultdict(set)
+        for path, (number, stem, role, layout) in files.items():
             if not path.exists():
                 raise Problem(f"{path.relative_to(root)} was removed. Keep published migration history intact.")
-            pair = versions[int(ver)]
+            if len(number) > 30:
+                raise Problem("Migration version exceeds 30 digits.")
+            version = int(number)
+            pair = versions[version]
             if role in pair:
-                raise Problem(f"Duplicate migration {ver}.{role} in {folder.relative_to(root)}.")
+                raise Problem(f"Duplicate migration {number}.{role} in {folder.relative_to(root)}.")
+            labels[version].add((stem, layout))
             pair[role] = path
+
+        workloads = {int(n) for n, _, role, _ in edits if role == "during"}
+        first = min((int(n) for n, _, role, _ in edits if role != "during"), default=float("inf"))
         history = []
         for version, pair in sorted(versions.items()):
             path = next(iter(pair.values()))
             targeted = version >= first or version in workloads
             if "up" not in pair or ((targeted or "during" in pair) and "down" not in pair):
                 raise Problem(f"{path.relative_to(root)} needs matching up.sql and down.sql files.")
-            if len({p.name.rsplit('.', 2)[0] for p in pair.values()}) > 1:
+            if len(labels[version]) != 1:
                 raise Problem(f"{path.relative_to(root)} has mismatched filenames for this version.")
             if targeted:
                 yield history.copy(), pair
             history.append(pair["up"])
 
 
-def check(root, changed=None, force=False):
+def check(root, changed=None, force=False, *, probe=False, exports=None):
     root = Path(root).resolve(strict=True)
     if not root.is_dir():
         raise Problem("Expected a project directory.")
     results = []
+    budget = dict(left=MAX_PROBES_TOTAL, deadline=time.monotonic() + 30) if probe else None
     for history, pair in discover(root, changed, force):
         if len(results) >= 100:
             raise Problem("More than 100 targeted versions. Run against a narrower directory.")
-        results.append(rehearse(history, pair, root))
+        results.append(rehearse(history, pair, root, budget=budget, exports=exports))
     return results
 
 
@@ -467,11 +582,26 @@ def safe(value):
     return re.sub(r"[^A-Za-z0-9 _./()'+:,-]", "?", str(value))[:450].replace("::", ": ")
 
 
+def label(run):
+    if "probe" not in run:
+        return run["scenario"]
+    event = run["probe"]
+    field = "." + event["column"] if event["column"] else ""
+    return safe(f"probe {event['operation']} {event['table']}{field}")
+
+
+def coverage(result):
+    p = result["probes"]
+    stop = f", {p['stop']}" if "stop" in p else ""
+    return (f"{safe(result['migration'])} - {p['tested']} tested, {p['rejected']} rejected, "
+            f"{p['unchanged']} unchanged, {p['planned'] - p['attempted']} untried{stop}")
+
+
 def display(results, ci):
     runs = [run for result in results for run in result.get("runs", (result,))]
     for result in runs:
         print(f"{result['status'].upper()}  {safe(result['path'])}:{result['line']}  "
-              f"({result['scenario']}, {result.get('seed', 'incomplete')} rehearsal)")
+              f"({label(result)}, {result.get('seed', 'incomplete')} rehearsal)")
         for table, counts in result["rows"].items():
             print(f"  {safe(table)}  {counts['before']} -> {counts['after']}  "
                   f"missing {counts['removed']}, unexpected {counts['added']}")
@@ -481,6 +611,10 @@ def display(results, ci):
             print(f"  {path}:{issue['line']} [{issue['stage']}] {msg}")
             if ci:
                 print(f"::error file={path.replace(',', '%2C').replace(':', '%3A')},line={issue['line']}::{msg}")
+    summaries = [coverage(r) for r in results if "probes" in r]
+    if not ci:
+        for summary in summaries:
+            print("Probes " + summary)
     if ci and results:
         print("::sandbox-summary::")
         print("### Rollback Witness\n\nMigration | Replay | Result | Missing | Unexpected\n---|---|---|---:|---:")
@@ -488,7 +622,7 @@ def display(results, ci):
             rows = list(item["rows"].values())
             counts = [str(sum(r[k] for r in rows)) if item["status"] != "error" else "?"
                       for k in ("removed", "added")]
-            print(f"`{safe(item['migration'])}` | {item['scenario']} | "
+            print(f"`{safe(item['migration'])}` | {label(item)} | "
                   f"{item['status'].upper()} | {' | '.join(counts)}")
         for item in runs:
             for issue in item["issues"]:
@@ -498,6 +632,8 @@ def display(results, ci):
                 elif issue.get("code") in {"row_change", "missing", "unexpected"}:
                     print(f"\n**{item['scenario']}** at `{safe(issue['path'])}:{issue['line']}` "
                           f"{safe(issue['message'])}")
+        for summary in summaries:
+            print("\nProbes " + summary)
         print("\nOnly synthetic data and migration-defined rows were compared. No row values are logged.")
         print("::end-sandbox-summary::")
 
@@ -508,6 +644,9 @@ def main():
     parser.add_argument("--ci", action="store_true", help="Emit Chainguard annotations and summary.")
     parser.add_argument("--sqlite", action="store_true", help="Treat every matching directory as SQLite.")
     parser.add_argument("--json", action="store_true", help="Emit a machine-readable report.")
+    parser.add_argument("--probe", action="store_true", help="Try bounded, generated application writes.")
+    parser.add_argument("--save-probe", type=Path, metavar="NEW_FILE",
+                        help="Save the first failing generated write. Implies --probe and never overwrites.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--all", action="store_true", help="Rehearse every discovered version.")
     mode.add_argument("--base", help="Git base commit ID for committed changes relative to HEAD.")
@@ -516,7 +655,15 @@ def main():
         base = None if args.all else args.base or os.environ.get("CHAINGUARD_BASE_REVISION")
         if base and Path(args.root).resolve() != Path.cwd().resolve():
             raise Problem("Use a Git base only from the repository root.")
-        found = check(args.root, changes(base), args.sqlite)
+        exports = [] if args.save_probe else None
+        found = check(args.root, changes(base), args.sqlite,
+                      probe=bool(args.probe or args.save_probe), exports=exports)
+        if exports:
+            try:
+                with args.save_probe.open("x", encoding="utf-8", newline="\n") as stream:
+                    stream.write(exports[0] + "\n")
+            except OSError as exc:
+                raise Problem("Could not save the probe. Choose an unused, writable filename.") from exc
         code = max((EXIT[r["status"]] for r in found), default=0)
         if args.json:
             print(json.dumps({"format": 1, "checked": len(found), "results": found}, ensure_ascii=True))
