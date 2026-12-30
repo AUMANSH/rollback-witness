@@ -267,17 +267,17 @@ def row_targets(rows, table, keys):
     # avoid counting the same row twice when only one complete key exists.
     # The original snapshot stores each cell as (type name, value). Column
     # ids index these cells, while PK positions determine the sort order.
-    size = 0
-    for row in rows:
-        if all(row[key[0]][1] is not None for key in keys):
-            size += 1
-            if size == 2:
-                break
+    size = sum(1 for row in rows if all(row[key[0]][1] is not None for key in keys))
     selected = ", ".join(fields)
     binary = [f"{field} COLLATE BINARY" for field in fields]
-    for edge, direction in (("first", "ASC"), ("last", "DESC"))[:size]:
+    # Use the upper middle for even sizes. Only the rank enters the SQL.
+    # The upgrade must preserve the original rows before a probe can run.
+    samples = [("first", "ASC", 0), ("last", "DESC", 0), ("middle", "ASC", size // 2)]
+    for edge, direction, offset in samples[:size]:
         order = ", ".join(f"{field} {direction}" for field in binary)
         target = f"{source} ORDER BY {order} LIMIT 1"
+        if offset:
+            target += f" OFFSET {offset}"
         where = f" WHERE ({', '.join(binary)}) = (SELECT {selected}{target})"
         yield edge, where, target
 
@@ -317,8 +317,11 @@ def candidates(before, definitions):
             fields = ", ".join(quote(col[1]) for col in writable)
             tail = f"({fields}) SELECT {fields}{targets[0][2]}" if fields else "DEFAULT VALUES"
             attempts.insert(1, Write("insert", name, None, f"INSERT INTO {table} {tail};"))
+        # For composite keys, try one edit at each rank before the deletes.
+        # Single-column integer keys keep their update, insert, delete order.
+        delete_at = max(2, len(targets))
         for index, (edge, where, _) in enumerate(targets):
-            attempts.insert(2 + index, Write("delete", name, None, f"DELETE FROM {table}{where};", edge))
+            attempts.insert(delete_at + index, Write("delete", name, None, f"DELETE FROM {table}{where};", edge))
         by_table.append(attempts)
     # Give other tables a chance before trying a second write on the first.
     for round_ in zip_longest(*by_table):
